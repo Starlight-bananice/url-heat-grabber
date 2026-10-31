@@ -150,6 +150,24 @@ class TaskFlowTests(unittest.TestCase):
         (self.root / 'urls.txt').write_text('\n'.join(urls))
         return ['--input', str(self.root / 'urls.txt'), '--output', str(self.root / 'result.xlsx')]
 
+    def test_macos_xhs_runs_after_other_browser_workers_have_closed(self):
+        import threading
+        args = self.prepare(['https://www.iesdouyin.com/share/video/123',
+                             'https://weibo.com/1/1',
+                             'https://www.xiaohongshu.com/explore/1234567890abcdef12345678'])
+        closed = set()
+        caller = threading.current_thread()
+        def worker(bucket, group, driver_path, mode, system, config, callback):
+            if group == 'xiaohongshu':
+                self.assertIs(threading.current_thread(), caller)
+                self.assertEqual(closed, {'douyin', 'other'})
+            for index, url in bucket:
+                callback(index, engine.opt_result_row(url, metrics=('1', '', '', '', '')))
+            closed.add(group)
+        with patch('engine.opt_worker', worker), patch('engine.platform.system', return_value='Darwin'):
+            self.assertEqual(engine.opt_main(args), 0)
+        self.assertIn('xiaohongshu', closed)
+
     def test_event_sequence_and_unknown_site_is_not_success(self):
         events = []
         args = self.prepare(['https://example.com/test'])

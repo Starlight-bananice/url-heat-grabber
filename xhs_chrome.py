@@ -17,12 +17,12 @@ _CREATE = '''on run argv
         return targetId
     end tell
 end run'''
-_EXECUTE = '''on run argv
+_EXECUTE = r'''on run argv
     tell application "Google Chrome"
         repeat with browserWindow in windows
             repeat with browserTab in tabs of browserWindow
                 if (id of browserTab as string) is item 1 of argv then
-                    if URL of browserTab does not start with "https://www.xiaohongshu.com/" then error "Unexpected tab origin"
+                    if URL of browserTab does not start with "https://www.xiaohongshu.com/" then return "{\"pendingNavigation\":true}"
                     return execute browserTab javascript (item 2 of argv)
                 end if
             end repeat
@@ -67,6 +67,7 @@ _SNAPSHOT = r'''JSON.stringify((() => {
     const text = el => el ? (el.innerText || '').trim() : '';
     const read = selector => text(toolbar?.querySelector(selector));
     return {url:location.href,title:document.title,text:text(document.body),
+        readyState:document.readyState,documentId:performance.timeOrigin,
         pendingNavigation:Boolean(window.__URLHEAT_NAVIGATING__),
         note:note?.noteId === id ? note : null,
         content:visible(root?.querySelector('.note-content, .note-scroller')),
@@ -84,7 +85,14 @@ def _run(script, *arguments):
         raise RuntimeError('连接原 Chrome 失败，请确认 Chrome 已打开。') from exc
     if result.returncode:
         # Never include returned page/session values or the command in logs.
-        raise RuntimeError('原 Chrome 页面访问失败，请检查自动化权限及“允许 Apple 事件中的 JavaScript”。')
+        error = result.stderr or ''
+        code = re.search(r'\((-?\d+)\)\s*$', error)
+        suffix = f'（系统错误 {code[1]}）' if code else f'（退出码 {result.returncode}）'
+        if code and code[1] == '-1743':
+            raise RuntimeError('系统未允许此应用控制 Chrome，请检查自动化权限。' + suffix)
+        if 'JavaScript' in error and any(word in error.lower() for word in ('disabled', 'turned off', '禁用', '关闭', '不允许')):
+            raise RuntimeError('Chrome 未允许 Apple 事件中的 JavaScript。' + suffix)
+        raise RuntimeError('原 Chrome 页面读取失败' + suffix + '；请确认抓取标签页仍打开。')
     return result.stdout.strip()
 
 
@@ -117,27 +125,66 @@ class OriginalChrome:
             self.requested_url = url
         match = re.fullmatch(r'/(?:explore|discovery/item)/([a-fA-F0-9]{24})/?', urlsplit(url).path)
         note_id = match[1] if match else ''
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + max(timeout, 20.0)
         page = None
+        previous = None
+        stable_since = time.monotonic()
+        content_since = None
         while True:
+            if stop_event and stop_event.is_set():
+                return dict(url=url, title='', text='')
             try:
                 current = self._snapshot(note_id)
                 # Navigation can briefly expose the previous document. Never reuse it.
                 actual = urlsplit(current.get('url', ''))
-                if not current.get('pendingNavigation') and (not match or actual.path.rstrip('/').endswith('/' + match[1]) or actual.path in ('/404', '/login', '/website-login/error')):
+                if (actual.hostname == 'www.xiaohongshu.com'
+                        and not current.get('pendingNavigation')
+                        and current.get('readyState') != 'loading'
+                        and (not match or actual.path.rstrip('/').endswith('/' + match[1]) or actual.path in ('/404', '/login', '/website-login/error'))):
                     page = current
-            except RuntimeError:
-                if time.monotonic() >= deadline:
+                else:
+                    page = None
+            except RuntimeError as exc:
+                page = None
+                # Permission failures cannot be fixed by waiting for a redirect.
+                if '权限' in str(exc) or '未允许' in str(exc) or time.monotonic() >= deadline:
                     raise
+            now = time.monotonic()
+            signature = None
             if page:
                 info = (page.get('note') or {}).get('interactInfo') or {}
                 has_counts = any(info.get(key) not in (None, '') for key in ('likedCount', 'commentCount', 'collectedCount'))
                 has_counts = has_counts or any(re.search(r'\d', value) for value in page.get('domMetrics', []))
-                if has_counts or page.get('errors') or urlsplit(page.get('url', '')).path in ('/404', '/website-login/error'):
+                status_text = page.get('title', '') + page.get('text', '')
+                blocked = tuple(marker for marker in (
+                    'IP存在风险', '安全限制', '访问频繁', '网络存在风险', '请完成验证', '验证码'
+                ) if marker in status_text)
+                content_ready = bool(page.get('note') or page.get('content'))
+                terminal_path = actual.path in ('/404', '/login', '/website-login/error')
+                signature = (page.get('url'), page.get('documentId'), page.get('readyState'),
+                             (page.get('note') or {}).get('noteId'),
+                             page.get('content'), page.get('errors'), blocked,
+                             json.dumps(info, sort_keys=True), tuple(page.get('domMetrics', [])))
+                if signature != previous:
+                    stable_since = now
+                    content_since = None
+                usable = bool(content_ready or page.get('errors') or terminal_path or blocked)
+                stable = now - stable_since >= 1.5
+                if usable and stable and content_since is None:
+                    content_since = now
+                terminal = bool(page.get('errors') or terminal_path or not content_ready)
+                if usable and stable and (has_counts or terminal or now - content_since >= timeout):
                     return page
-            if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
-                return page or dict(url=url, title='', text='')
-            time.sleep(0.4)
+            else:
+                stable_since = now
+                content_since = None
+            previous = signature
+            if now >= deadline:
+                raise RuntimeError('小红书页面跳转或内容加载尚未稳定，本次未读取互动数据。')
+            if stop_event:
+                stop_event.wait(0.4)
+            else:
+                time.sleep(0.4)
 
     def close(self):
         if self.tab_id:

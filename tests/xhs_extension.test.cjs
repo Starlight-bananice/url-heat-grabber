@@ -25,7 +25,7 @@ function fixture() {
     },
     scripting: {executeScript: async options => {scripts.push(options); return [{result:{content:true}}];}}
   };
-  const context = vm.createContext({chrome, URL, Date, Set, Error, setTimeout,
+  const context = vm.createContext({chrome, URL, Date, Set, Error, setTimeout, performance: {timeOrigin: 123},
     AbortSignal, crypto: require('node:crypto').webcrypto});
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../chrome_extension/background.js'), 'utf8'), context);
   const run = code => vm.runInContext(code, context);

@@ -20,6 +20,50 @@ class ChromeBridgeTests(unittest.TestCase):
     def setUp(self):
         engine.OPT_STOP_EVENT.clear()
 
+    def capture(self, snapshot, timeout=5):
+        chrome = xhs_chrome.OriginalChrome.__new__(xhs_chrome.OriginalChrome)
+        chrome.tab_id = '123'
+        chrome.requested_url = URL
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(chrome, '_snapshot', side_effect=lambda _: snapshot(clock[0])), \
+                patch.object(xhs_chrome.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(xhs_chrome.time, 'sleep', side_effect=sleep):
+            result = chrome.read_page(URL, timeout)
+        return result, clock[0]
+
+    def test_waits_through_redirect_before_returning_metrics(self):
+        def snapshot(now):
+            if now < 1.2:
+                return page(likes=999)
+            if now < 2:
+                return {'pendingNavigation': True}
+            return dict(page(likes=5), readyState='complete', documentId=2)
+        result, elapsed = self.capture(snapshot)
+        self.assertEqual(result['note']['interactInfo']['likedCount'], 5)
+        self.assertGreaterEqual(elapsed, 3.5)
+
+    def test_timeout_does_not_reuse_page_from_before_navigation(self):
+        with self.assertRaisesRegex(RuntimeError, '尚未稳定'):
+            self.capture(lambda now: page() if now < 0.4 else {'pendingNavigation': True})
+
+    def test_stable_content_without_metrics_gets_time_to_load_counts(self):
+        result, elapsed = self.capture(lambda _: {'url': URL, 'content': True})
+        self.assertTrue(result['content'])
+        self.assertGreaterEqual(elapsed, 6.5)
+
+    def test_read_errors_report_safe_system_code_without_page_values(self):
+        for stderr, expected in (
+            ('Not authorized (-1743)', '自动化权限'),
+            ('private-page-token (-1728)', '系统错误 -1728'),
+        ):
+            with self.subTest(stderr=stderr), patch.object(xhs_chrome.subprocess, 'run',
+                    return_value=Mock(returncode=1, stderr=stderr)):
+                with self.assertRaisesRegex(RuntimeError, expected) as error:
+                    xhs_chrome._run('script')
+                self.assertNotIn('private-page-token', str(error.exception))
+
     def test_rejects_unrelated_origin_before_browser_access(self):
         for url in ('https://example.org/', 'https://www.xiaohongshu.com.example.org/', 'file:///tmp/test'):
             with self.subTest(url=url), patch.object(xhs_chrome, '_run') as run:
@@ -34,7 +78,13 @@ class ChromeBridgeTests(unittest.TestCase):
         old = page(SECOND)
         pending = dict(page(), pendingNavigation=True)
         current = page()
-        with patch.object(xhs_chrome, '_run', side_effect=['', json.dumps(pending), json.dumps(old), json.dumps(current)]), patch.object(xhs_chrome.time, 'sleep'):
+        responses = iter(['', json.dumps(pending), json.dumps(old)])
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(xhs_chrome, '_run', side_effect=lambda *args: next(responses, json.dumps(current))), \
+                patch.object(xhs_chrome.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(xhs_chrome.time, 'sleep', side_effect=sleep):
             self.assertEqual(chrome.read_page(URL, 5), current)
 
     def test_only_original_tab_is_used_without_exporting_a_session(self):

@@ -1,6 +1,8 @@
 # 链接热度抓取
 
-本地批量链接检查与互动数据采集工具。当前 macOS 和 Windows 正式版均为 **v0.7.4**，支持实时结果、任务记录和断点续跑。
+本地批量链接检查与互动数据采集工具。当前 macOS 和 Windows 正式版均为 **v0.7.5**，支持实时结果、任务记录和断点续跑。
+
+v0.7.5 修复链接跳转未稳定就开始读取的问题：抓取前等待地址与页面文档连续稳定 1.5 秒，跳转或重新加载时重新计时；小红书复核最多等待 20 秒，未稳定时保留为可重试失败，并区分权限与其他 Chrome 调用错误。macOS 先完成其他平台并关闭无头浏览器，再执行小红书初查与当前 Chrome 复核，避免原生 Chrome 调用接到临时浏览器实例。抖音分享链接跟随网站实际跳转到视频或图文页，从当前作品页面读取互动数。续跑会重查旧版小红书和抖音分享链接结果。
 
 v0.7.4 将当前小红书两轮抓取方案以新版本发布，让已安装任一 0.7.3 的设备也能通过软件内检查更新升级。仅访问受限和需验证的小红书链接进入已登录 Chrome 复核，无数据与已删除直接保存；保留删除误判修复，其他平台保持原有无头抓取方式。
 
@@ -38,12 +40,12 @@ v0.6.7 的 iesdouyin 电脑版取数修复继续保留，仅对原始 iesdouyin 
 
 ## 下载
 
-已安装 0.7.3 的设备可直接在软件内检查更新并升级到 0.7.4。
+已安装 0.7.4 及支持自动更新的旧版设备，可在软件内检查更新并升级到 0.7.5。
 
-[v0.7.4 正式版发布页](https://github.com/Starlight-bananice/url-heat-grabber/releases/tag/v0.7.4)
+[v0.7.5 正式版发布页](https://github.com/Starlight-bananice/url-heat-grabber/releases/tag/v0.7.5)
 
-- [下载 macOS（Apple Silicon）](https://github.com/Starlight-bananice/url-heat-grabber/releases/download/v0.7.4/URLHeat-0.7.4-macOS-arm64.zip)
-- [下载 Windows x64](https://github.com/Starlight-bananice/url-heat-grabber/releases/download/v0.7.4/URLHeat-0.7.4-windows-x64.zip)
+- [下载 macOS（Apple Silicon）](https://github.com/Starlight-bananice/url-heat-grabber/releases/download/v0.7.5/URLHeat-0.7.5-macOS-arm64.zip)
+- [下载 Windows x64](https://github.com/Starlight-bananice/url-heat-grabber/releases/download/v0.7.5/URLHeat-0.7.5-windows-x64.zip)
 
 **Mac 首次打开提示“Apple 无法验证”？请按下方的[处理步骤](#macos-unverified)操作。**
 

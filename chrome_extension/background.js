@@ -54,6 +54,7 @@ function snapshot(noteId) {
   const info = note?.interactInfo;
   return {
     url: location.href, title: document.title,
+    readyState: document.readyState, documentId: performance.timeOrigin,
     text: text(document.body).slice(0, 120000),
     pendingNavigation: Boolean(window.__URLHEAT_NAVIGATING__),
     note: note?.noteId === id ? {noteId: id, interactInfo: {

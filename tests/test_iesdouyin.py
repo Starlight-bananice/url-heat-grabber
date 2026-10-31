@@ -8,6 +8,42 @@ import engine
 
 
 class IesdouyinTests(unittest.TestCase):
+    def test_stream_metrics_belong_to_requested_work_and_preserve_zero(self):
+        data = [None, {'awemeId': 'other', 'stats': {'diggCount': 999}},
+                {'aweme': {'detail': {'awemeId': '123', 'stats': {
+                    'diggCount': 0, 'commentCount': 6, 'collectCount': 2, 'shareCount': 2}}}}]
+        source = '<script>self.__pace_f.push(' + json.dumps([1, '8:' + json.dumps(data)]) + ')</script>'
+        self.assertEqual(engine.opt_iesdouyin_detail_metrics(source, '123'), ('0', '6', '2', '2'))
+        self.assertIsNone(engine.opt_iesdouyin_detail_metrics(source, '456'))
+        self.assertIsNone(engine.opt_iesdouyin_detail_metrics('self.__pace_f.push([broken)', '123'))
+
+    def test_navigation_wait_resets_for_redirect_and_same_url_document_reload(self):
+        driver = Mock()
+        clock = [0.0]
+        def state(_):
+            now = clock[0]
+            if now < 1:
+                return ['https://www.iesdouyin.com/share/video/123', 'interactive', 1]
+            return ['https://www.douyin.com/note/123', 'complete', 2 if now < 2 else 3]
+        def sleep(seconds):
+            clock[0] += seconds
+        driver.execute_script.side_effect = state
+        with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(engine.time, 'sleep', side_effect=sleep):
+            engine.opt_wait_navigation(driver, 10)
+        self.assertGreaterEqual(clock[0], 3.5)
+
+    def test_navigation_does_not_accept_a_loading_document(self):
+        driver = Mock()
+        driver.execute_script.return_value = ['https://www.douyin.com/note/123', 'loading', 1]
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(engine.time, 'sleep', side_effect=sleep):
+            with self.assertRaisesRegex(engine.TimeoutException, '跳转尚未稳定'):
+                engine.opt_wait_navigation(driver, 2)
+
     def test_regular_douyin_reads_hidden_data_e2e_metrics_on_both_platforms(self):
         keys = ('video-player-digg', 'feed-comment-icon',
                 'video-player-collect', 'video-player-share')
@@ -51,6 +87,7 @@ class IesdouyinTests(unittest.TestCase):
     def run_page(self, labels=None, title='', text='', captcha=False, visible=True, wait=None):
         driver = Mock()
         driver.title = title
+        driver.current_url = 'https://www.douyin.com/video/123'
         driver.execute_script.side_effect = lambda script, *args: args[0].text if args else text
         keys = ('video-player-digg', 'feed-comment-icon',
                 'video-player-collect', 'video-player-share')
@@ -65,11 +102,19 @@ class IesdouyinTests(unittest.TestCase):
 
         driver.find_elements.side_effect = elements
         url = 'https://www.iesdouyin.com/share/video/123'
-        with patch.object(engine, 'opt_navigate') as navigate, patch.object(engine, 'WebDriverWait') as waiter:
+        clock = [0.0]
+        def until(ready):
             if wait:
-                waiter.return_value.until.side_effect = lambda ready: wait(ready, driver)
+                wait(ready, driver)
+            ready(driver)
+            clock[0] += 2
+            if not ready(driver):
+                raise engine.TimeoutException()
+        with patch.object(engine, 'opt_navigate') as navigate, patch.object(engine, 'WebDriverWait') as waiter, \
+                patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]):
+            waiter.return_value.until.side_effect = until
             row = engine.opt_process_one((1, url), driver, '1', 'Darwin', engine.OptimizedConfig())
-        navigate.assert_called_once_with(driver, 'https://www.douyin.com/video/123', engine.OptimizedConfig())
+        navigate.assert_called_once_with(driver, url, engine.OptimizedConfig())
         self.assertEqual(row['链接'], url)
         return row
 
@@ -103,7 +148,7 @@ class IesdouyinTests(unittest.TestCase):
         def wait(ready, driver):
             self.assertFalse(ready(driver))
             driver.execute_script.side_effect = lambda *args: '你要观看的视频不存在'
-            self.assertTrue(ready(driver))
+            ready(driver)
 
         row = self.run_page(captcha=True, wait=wait)
         self.assertEqual(row['链接状态'], '已删除')
@@ -124,7 +169,7 @@ class IesdouyinTests(unittest.TestCase):
                 'https://www.iesdouyin.com/share/video/789']
         rows = {str(i): {'链接': url, '链接状态': ''} for i, url in enumerate(urls, 1)}
         rows['2']['_douyin_parser_version'] = engine.OPT_DOUYIN_PARSER_VERSION
-        rows['3']['_iesdouyin_parser_version'] = 1
+        rows['3']['_iesdouyin_parser_version'] = engine.OPT_IESDOUYIN_PARSER_VERSION
         rows['3']['_douyin_parser_version'] = engine.OPT_DOUYIN_PARSER_VERSION
         with TemporaryDirectory() as root:
             path = Path(root) / 'checkpoint.json'

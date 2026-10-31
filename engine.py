@@ -1625,10 +1625,11 @@ OPT_COOLDOWNS = {
 }
 OPT_PARSER_VERSION = '0.5.2-macos-r2-ui1'
 OPT_DOUYIN_PARSER_VERSION = 1
+OPT_IESDOUYIN_PARSER_VERSION = 2
 OPT_TIEBA_PARSER_VERSION = 1
 OPT_TOUTIAO_PARSER_VERSION = 3
 OPT_WEIBO_PARSER_VERSION = 1
-OPT_XHS_PARSER_VERSION = 5
+OPT_XHS_PARSER_VERSION = 6
 OPT_RETRYABLE_STATUSES = {'处理失败', '访问受限', '需验证'}
 OPT_HTTP_HEADERS = {
     'User-Agent': (
@@ -2619,6 +2620,43 @@ def opt_wait_tieba_content(driver, timeout):
         return False
 
 
+def opt_wait_navigation(driver, timeout):
+    """Wait for a usable document and a quiet URL, including script redirects."""
+    previous = None
+    stable_since = time.monotonic()
+
+    def stable(current):
+        nonlocal previous, stable_since
+        if OPT_STOP_EVENT.is_set():
+            return True
+        try:
+            state = current.execute_script(
+                'return [location.href, document.readyState, performance.timeOrigin];'
+            )
+        except WebDriverException as exc:
+            if not opt_is_session_error(exc) and any(marker in str(exc).lower() for marker in (
+                    'execution context', 'document unloaded', 'navigation')):
+                previous = None
+                stable_since = time.monotonic()
+                return False
+            raise
+        now = time.monotonic()
+        if state[1] == 'loading' or not state[0] or state[0] == 'about:blank':
+            previous = None
+            stable_since = now
+            return False
+        identity = (state[0], state[2])
+        if identity != previous:
+            previous, stable_since = identity, now
+        return now - stable_since >= 1.5
+
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=0.25,
+                      ignored_exceptions=(StaleElementReferenceException,)).until(stable)
+    except TimeoutException as exc:
+        raise TimeoutException('页面跳转尚未稳定，本次未读取互动数据。') from exc
+
+
 def opt_navigate(driver, url, config):
     try:
         driver.get(url)
@@ -2628,6 +2666,7 @@ def opt_navigate(driver, url, config):
         except Exception:
             pass
     opt_wait_body(driver, min(config.element_timeout, config.page_timeout))
+    opt_wait_navigation(driver, config.page_timeout)
 
 
 def douyin_page(current_url, os_name=None, config=None):
@@ -2766,8 +2805,49 @@ def opt_iesdouyin_desktop_url(url):
     return f'https://www.douyin.com/{match[1]}/{match[2]}'
 
 
-def opt_process_iesdouyin(url, target, driver, judge_needs, config):
-    opt_navigate(driver, target, config)
+def opt_iesdouyin_detail_metrics(source, work_id):
+    """Read only this work's stats from the site's JSON page stream."""
+    if not isinstance(source, str):
+        return None
+
+    def find(value):
+        if isinstance(value, dict):
+            stats = value.get('stats')
+            if str(value.get('awemeId')) == work_id and isinstance(stats, dict):
+                values = tuple(opt_metric_value(stats.get(key)) for key in (
+                    'diggCount', 'commentCount', 'collectCount', 'shareCount'))
+                if any(value != '' for value in values):
+                    return values
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            return None
+        for child in children:
+            result = find(child)
+            if result is not None:
+                return result
+        return None
+
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'self\.__pace_f\.push\(\s*', source or ''):
+        try:
+            packet, _ = decoder.raw_decode(source, match.end())
+            if not isinstance(packet, list) or len(packet) < 2 or not isinstance(packet[1], str):
+                continue
+            _, _, payload = packet[1].partition(':')
+            result = find(json.loads(payload))
+            if result is not None:
+                return result
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def opt_process_iesdouyin(url, driver, judge_needs, config):
+    # The share endpoint determines /video/ versus /note/. Never force the type.
+    opt_navigate(driver, url, config)
+    work_id = urlparse(url).path.rstrip('/').rsplit('/', 1)[-1]
     keys = ('video-player-digg', 'feed-comment-icon',
             'video-player-collect', 'video-player-share')
 
@@ -2780,6 +2860,11 @@ def opt_process_iesdouyin(url, target, driver, judge_needs, config):
             By.CSS_SELECTOR, 'iframe[src*="/verifycenter/captcha/"]'
         )):
             return '需验证', None
+        stats = opt_iesdouyin_detail_metrics(current.page_source, work_id)
+        if stats is not None:
+            return '', stats
+        if urlparse(current.current_url).path.rstrip('/').rsplit('/', 1)[-1] != work_id:
+            return '', [None] * 4
         values = []
         for key in keys:
             # display:contents 节点也可能有互动数，不能按自身矩形过滤。
@@ -2796,22 +2881,31 @@ def opt_process_iesdouyin(url, target, driver, judge_needs, config):
             ))
         return '', values
 
+    last_page = None
+    stable_since = time.monotonic()
+
     def ready(current):
+        nonlocal last_page, stable_since
         if OPT_STOP_EVENT.is_set():
             return True
         status, values = read_page(current)
-        # 工具栏可能先显示文字再加载数字；无数字的情况等到超时再记 0。
-        # 验证层可能先于删除提示出现，继续等待正文完成状态判定。
-        if status:
-            return status == '已删除'
-        return all(value not in (None, '0') for value in values)
+        # 互动数和跳转地址都要稳定；验证层可能先于删除提示出现。
+        identity = (current.current_url, status, tuple(values or ()))
+        now = time.monotonic()
+        if identity != last_page:
+            last_page, stable_since = identity, now
+        usable = status == '已删除' or (not status and all(value is not None for value in values))
+        return usable and now - stable_since >= 1.5
 
     try:
-        WebDriverWait(driver, max(config.element_timeout, 10.0), poll_frequency=0.5,
+        WebDriverWait(driver, max(config.element_timeout, 15.0), poll_frequency=0.5,
                       ignored_exceptions=(StaleElementReferenceException,)).until(ready)
     except TimeoutException:
         pass
     status, values = read_page(driver)
+    identity = (driver.current_url, status, tuple(values or ()))
+    if identity != last_page or time.monotonic() - stable_since < 1.5:
+        return opt_result_row(url, status='处理失败')
     if status:
         return opt_result_row(url, status=status)
     if not all(value is not None for value in values):
@@ -2828,10 +2922,9 @@ def opt_process_one(item, driver, judge_needs, os_name, config):
 
     current_url = opt_normalize_url(url)
     try:
-        desktop_url = opt_iesdouyin_desktop_url(url)
-        if desktop_url:
-            row = opt_process_iesdouyin(url, desktop_url, driver, judge_needs, config)
-            row['_iesdouyin_parser_version'] = 1
+        if opt_iesdouyin_desktop_url(url):
+            row = opt_process_iesdouyin(url, driver, judge_needs, config)
+            row['_iesdouyin_parser_version'] = OPT_IESDOUYIN_PARSER_VERSION
             return row
         html_source = opt_load_page(driver, current_url, os_name, config)
         is_xhs = platform_name(current_url) == '小红书'
@@ -3140,7 +3233,7 @@ def opt_load_checkpoint(path, urls, signature):
                 and row.get('链接状态', '') not in OPT_RETRYABLE_STATUSES
                 and (
                     not opt_iesdouyin_desktop_url(urls[index - 1])
-                    or row.get('_iesdouyin_parser_version') == 1
+                    or row.get('_iesdouyin_parser_version') == OPT_IESDOUYIN_PARSER_VERSION
                 )
                 and (
                     platform_name(urls[index - 1]) != '抖音'
@@ -3297,6 +3390,11 @@ def opt_main(argv=None, on_event=None):
         for bucket in opt_split_buckets(groups[group], worker_limits[group]):
             tasks.append((bucket, group))
 
+    # macOS Apple Events may resolve another platform's temporary Chrome.
+    # Finish those sessions before the XHS phase switches to signed-in Chrome.
+    xhs_tasks = [task for task in tasks if task[1] == 'xiaohongshu' and os_name == 'Darwin']
+    tasks = [task for task in tasks if task not in xhs_tasks]
+
     print(
         f'开始处理 {total} 条链接；并发配置：头条 {config.toutiao_workers}、'
         f'抖音 {config.douyin_workers}、其他 {config.other_workers}，'
@@ -3318,6 +3416,11 @@ def opt_main(argv=None, on_event=None):
                 ]
                 for future in futures:
                     future.result()
+        for bucket, group in xhs_tasks:
+            if OPT_STOP_EVENT.is_set():
+                break
+            print('其他平台无头浏览器已全部关闭，开始小红书初查及 Chrome 复核。')
+            opt_worker(bucket, group, driver_path, judge_needs, os_name, config, callback)
     except KeyboardInterrupt:
         run_error = '用户中断'
         print('收到中断，正在保存已完成结果。')

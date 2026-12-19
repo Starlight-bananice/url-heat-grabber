@@ -61,6 +61,11 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             updater.release_from_payload(broken, '0.6.7', 'Darwin', 'arm64')
 
+    def test_macos_only_080(self):
+        payload = self.payload('0.8.0')
+        self.assertIsNone(updater.release_from_payload(payload, '0.7.5', 'Windows', 'AMD64'))
+        self.assertEqual(updater.release_from_payload(payload, '0.7.5', 'Darwin', 'arm64').version, '0.8.0')
+
     def test_checksum_and_corrupt_download(self):
         release = updater.release_from_payload(self.payload(), '0.6.7', 'Darwin', 'arm64')
         body = b'archive-data'

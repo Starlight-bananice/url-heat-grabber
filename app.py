@@ -19,16 +19,32 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import engine
+from native_clients import ClientSession, client_for
 import updater
 from ui_model import (METRICS, TaskStore, describe_result, metric_text, parse_links,
                       platform_name, read_links, valid_url, write_private_file,
                       write_result_workbook)
 
+IS_MAC = platform.system() == 'Darwin'
+CLIENT_HELPER = (Path(sys.executable).with_name('HeatClients') if getattr(sys, 'frozen', False)
+                 else Path(__file__).resolve().parent / 'build/clients/MacOS/HeatClients') if IS_MAC else None
 APP_TITLE = '链接热度抓取'
-APP_VERSION = '0.7.5'
-COLORS = dict(bg='#F3F5F2', surface='#FFFFFF', sidebar='#E9EDE7', ink='#213D33',
-              muted='#69796F', line='#DEE5DD', accent='#28684F', hover='#20543F',
-              pale='#E5F0E8', warning='#9A681D', danger='#B34D42', input='#F7F9F6')
+APP_VERSION = '0.8.0' if IS_MAC else '0.7.5'
+COLORS = dict(bg='#F1F4F8', surface='#FFFFFF', sidebar='#162436', ink='#182D43',
+              muted='#586C81', line='#DBE3ED', accent='#08786B', hover='#036457',
+              pale='#E0F4EF', warning='#AB5C0A', danger='#BF3C4F', input='#F8FAFC')
+WORKSPACES = {
+    'classic': ('链接工作台', '沿用原版浏览器抓取方式。小红书受限时使用已登录的 Chrome 复核。', '浏览器模式'),
+    'mixed': ('混合工作台', '一次导入多个平台，按微信、小红书、网页的顺序逐组处理，结果按原行回填。', '分组抓取'),
+    'xhs': ('小红书', '请先打开腾讯应用宝中的小红书。可同时修复笔记链接、读取作者和互动数。', '应用宝 · 安卓'),
+    'wechat': ('微信', '请先打开电脑版微信「搜一搜」。公众号和视频号一起抓取，期间请保持微信在前台。', '公众号 / 视频号'),
+}
+SCOPES = {'xhs': '小红书', 'wechat': '微信'}
+PAGES = {
+    **WORKSPACES,
+    'history': ('任务记录', '载入单条任务查看结果，或勾选多个任务依次续跑。', '本机存储'),
+    'guide': ('使用指南', '从选择工作台到导出结果，按需要查看各项操作。', '操作手册'),
+}
 
 
 def app_data_dir():
@@ -73,8 +89,9 @@ class UrlHeatApp(tk.Tk):
         super().__init__()
         self.data_dir = Path(data_dir) if data_dir else DATA_DIR
         self.store = TaskStore(self.data_dir)
+        self.clients = ClientSession(CLIENT_HELPER) if CLIENT_HELPER else None
         self.title(APP_TITLE)
-        self.geometry('1240x880')
+        self.geometry('1280x870')
         self.minsize(1080, 760)
         self.configure(bg=COLORS['bg'])
         self.protocol('WM_DELETE_WINDOW', self.close_app)
@@ -102,6 +119,9 @@ class UrlHeatApp(tk.Tk):
         self._history_queue = []
         self.log_lines = []
         self.current_page = 'workspace'
+        self.workspace = 'classic'
+        self.drafts = {}
+        self.repair = tk.BooleanVar(value=False)
         self.current_filter = '全部'
         self.result_view = 'results'
         self.result_focus = False
@@ -153,23 +173,24 @@ class UrlHeatApp(tk.Tk):
         self.style = ttk.Style(self)
         self.style.theme_use('clam')
         self.style.configure('.', font=(self.font_name, 11), foreground=COLORS['ink'], background=COLORS['surface'])
-        self.style.configure('TButton', padding=(12, 5 if self.compact else 7), borderwidth=1, relief='flat',
+        self.style.configure('TButton', width=0, padding=(13, 6), borderwidth=1, relief='flat',
                              background=COLORS['surface'], bordercolor=COLORS['line'], focuscolor=COLORS['accent'])
-        self.style.map('TButton', background=[('active', COLORS['pale']), ('disabled', '#F0F2EE')],
-                       foreground=[('disabled', '#9BA69E')], bordercolor=[('focus', COLORS['accent'])])
+        self.style.map('TButton', background=[('active', COLORS['pale']), ('disabled', '#EFF3F7')],
+                       foreground=[('disabled', '#8293A6')], bordercolor=[('focus', COLORS['accent'])])
         self.style.configure('Primary.TButton', background=COLORS['accent'], foreground='#FFFFFF',
-                             bordercolor=COLORS['accent'], font=(self.font_name, 12, 'bold'), padding=(15, 8 if self.compact else 10))
-        self.style.map('Primary.TButton', background=[('disabled', '#AAB9AE'), ('active', COLORS['hover'])],
-                       foreground=[('disabled', '#FFFFFF')], bordercolor=[('disabled', '#AAB9AE')])
+                             bordercolor=COLORS['accent'], font=(self.font_name, 12, 'bold'), padding=(15, 9))
+        self.style.map('Primary.TButton', background=[('disabled', '#8CAFAA'), ('active', COLORS['hover'])],
+                       foreground=[('disabled', '#FFFFFF')], bordercolor=[('disabled', '#8CAFAA')])
         self.style.configure('Quiet.TButton', borderwidth=0, padding=(10, 4 if self.compact else 5), background=COLORS['surface'], foreground=COLORS['muted'])
-        self.style.configure('Tab.TButton', borderwidth=0, padding=(12, 5 if self.compact else 7), background=COLORS['surface'], foreground=COLORS['muted'])
-        self.style.configure('Selected.Tab.TButton', borderwidth=0, padding=(12, 5 if self.compact else 7), background=COLORS['pale'], foreground=COLORS['accent'], font=(self.font_name, 11, 'bold'))
+        self.style.configure('Tab.TButton', borderwidth=0, padding=(13, 6), background=COLORS['surface'], foreground=COLORS['muted'])
+        self.style.configure('Selected.Tab.TButton', borderwidth=0, padding=(13, 6), background=COLORS['pale'], foreground=COLORS['accent'], font=(self.font_name, 11, 'bold'))
         self.style.map('Selected.Tab.TButton', background=[('active', COLORS['pale'])])
-        self.style.configure('Nav.TButton', borderwidth=0, anchor='w', padding=(16, 12), background=COLORS['sidebar'], foreground=COLORS['muted'])
-        self.style.configure('Active.Nav.TButton', background='#D7E4D8', foreground=COLORS['ink'], borderwidth=0,
-                             anchor='w', padding=(16, 12), font=(self.font_name, 11, 'bold'))
-        for style in ('Nav.TButton', 'Active.Nav.TButton'):
-            self.style.map(style, background=[('active', '#DAE4D8')])
+        for style, bg, fg in [('Nav.TButton', COLORS['sidebar'], '#CFDCEB'),
+                              ('Active.Nav.TButton', '#254758', '#91F0D4')]:
+            self.style.configure(style, borderwidth=0, anchor='w', padding=(14, 12), background=bg,
+                                 foreground=fg, font=(self.font_name, 12, 'bold' if style.startswith('Active') else 'normal'),
+                                 focuscolor=bg)
+            self.style.map(style, background=[('active', '#264356')], foreground=[('active', '#FFFFFF')])
         self.style.configure('TCheckbutton', background=COLORS['surface'], padding=(0, 2 if self.compact else 4))
         self.style.map('TCheckbutton', background=[('active', COLORS['surface'])])
         self.style.configure('TRadiobutton', background=COLORS['surface'], padding=(0, 1 if self.compact else 3))
@@ -179,15 +200,15 @@ class UrlHeatApp(tk.Tk):
         self.style.configure('Treeview', font=(self.font_name, 11), rowheight=36, borderwidth=0,
                              fieldbackground=COLORS['surface'], background=COLORS['surface'], foreground=COLORS['ink'])
         self.style.configure('Treeview.Heading', font=(self.font_name, 10, 'bold'), padding=(8, 9),
-                             background='#F0F4EF', foreground=COLORS['muted'], borderwidth=0, relief='flat')
-        self.style.map('Treeview', background=[('selected', '#DAEBDD')], foreground=[('selected', '#193B2B')])
-        self.style.map('Treeview.Heading', background=[('active', '#E9F0E7')])
-        self.style.configure('Horizontal.TProgressbar', troughcolor='#E5EAE2', background=COLORS['accent'],
-                             borderwidth=0, bordercolor='#E5EAE2', lightcolor=COLORS['accent'], darkcolor=COLORS['accent'])
+                             background='#EFF3F8', foreground=COLORS['muted'], borderwidth=0, relief='flat')
+        self.style.map('Treeview', background=[('selected', '#D4EFEA')], foreground=[('selected', '#123A3B')])
+        self.style.map('Treeview.Heading', background=[('active', '#E4EBF2')])
+        self.style.configure('Horizontal.TProgressbar', thickness=5, troughcolor='#E2EAF0', background=COLORS['accent'],
+                             borderwidth=0, bordercolor='#E2EAF0', lightcolor=COLORS['accent'], darkcolor=COLORS['accent'])
         for orientation in ('Vertical', 'Horizontal'):
             self.style.configure(f'{orientation}.TScrollbar', borderwidth=0, arrowsize=8,
-                                 background='#DAE2D7', troughcolor=COLORS['surface'],
-                                 bordercolor=COLORS['surface'], lightcolor='#DAE2D7', darkcolor='#DAE2D7')
+                                 background='#CBD6E1', troughcolor=COLORS['surface'],
+                                 bordercolor=COLORS['surface'], lightcolor='#CBD6E1', darkcolor='#CBD6E1')
             self.style.layout(f'{orientation}.TScrollbar', [(f'{orientation}.Scrollbar.trough', {
                 'sticky': 'nswe', 'children': [(f'{orientation}.Scrollbar.thumb', {'sticky': 'nswe', 'expand': True})]})])
 
@@ -204,48 +225,59 @@ class UrlHeatApp(tk.Tk):
     def build_ui(self):
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
-        sidebar = self.frame(self, 'sidebar', width=182)
+        sidebar = self.frame(self, 'sidebar', width=196)
         sidebar.grid(row=0, column=0, sticky='nsew')
         sidebar.pack_propagate(False)
         brand = self.frame(sidebar, 'sidebar')
-        brand.pack(fill='x', padx=22, pady=(32, 26))
+        brand.pack(fill='x', padx=20, pady=(28, 30))
         self.brand_icon = tk.PhotoImage(file=str(ASSET_DIR / 'sidebar_icon.png'))
-        tk.Label(brand, image=self.brand_icon, bg=COLORS['sidebar'], bd=0).pack(anchor='w', pady=(0, 12))
+        tk.Label(brand, image=self.brand_icon, bg=COLORS['sidebar'], bd=0).pack(side='left', padx=(0, 10))
         if platform.system() == 'Windows':
             self.iconbitmap(default=str(ASSET_DIR / 'app_icon.ico'))
-        self.label(brand, '链接热度', size=18, bold=True).pack(anchor='w')
-        self.label(brand, 'URL HEAT', size=10, color='muted').pack(anchor='w', pady=(3, 0))
-        self.label(sidebar, '工作空间', size=9, color='muted').pack(anchor='w', padx=27, pady=(8, 10))
+        self.label(brand, '链接热度', size=16, color='#FFFFFF', bold=True).pack(anchor='w')
+        self.label(brand, 'URL HEAT', size=9, color='#8CB2C8', bold=True).pack(anchor='w')
         self.nav_buttons = {}
-        for key, label in (('workspace', '＋   链接工作台'), ('history', '◷   任务记录'), ('guide', '？   使用指南')):
-            button = ttk.Button(sidebar, text=label, style='Nav.TButton', command=lambda name=key: self.show_page(name))
-            button.pack(fill='x', padx=12, pady=3)
-            self.nav_buttons[key] = button
+        self.nav_icons = {}
+        for section, keys in [('抓取工作台', WORKSPACES), ('管理与帮助', ('history', 'guide'))]:
+            self.label(sidebar, section, size=10, color='#92A9BE').pack(anchor='w', padx=26, pady=(14, 8))
+            for key in keys:
+                if not IS_MAC and key not in ('classic', 'history', 'guide'):
+                    continue
+                icon = tk.PhotoImage(file=str(ASSET_DIR / 'navigation' / (key + '.png')))
+                self.nav_icons[key] = icon
+                button = ttk.Button(sidebar, text='   ' + PAGES[key][0], image=icon, compound='left',
+                                    style='Nav.TButton', command=lambda name=key: self.show_page(name))
+                button.pack(fill='x', padx=12, pady=2)
+                self.nav_buttons[key] = button
         bottom = self.frame(sidebar, 'sidebar')
-        bottom.pack(side='bottom', fill='x', padx=24, pady=25)
-        self.line(bottom).pack(fill='x', pady=(0, 14))
-        self.label(bottom, '文件保存在本机', size=10, color='muted').pack(anchor='w')
+        bottom.pack(side='bottom', fill='x', padx=21, pady=22)
+        self.frame(bottom, '#304459', height=1).pack(fill='x', pady=(0, 14))
+        self.label(bottom, '任务和结果保存在本机', size=10, color='#ABC1D4').pack(anchor='w')
         version_row = self.frame(bottom, 'sidebar')
-        version_row.pack(fill='x', pady=(7, 0))
-        self.label(version_row, APP_VERSION, size=9, color='muted').pack(side='left')
-        self.style.configure('Update.TButton', font=(self.font_name, 9), padding=(4, 2),
-                             borderwidth=0, background=COLORS['sidebar'])
+        version_row.pack(fill='x', pady=(8, 0))
+        self.label(version_row, 'v' + APP_VERSION, color='#FFFFFF', bold=True).pack(side='left')
+        self.style.configure('Update.TButton', font=(self.font_name, 10), padding=(6, 4), borderwidth=0,
+                             foreground='#81E2C5', background=COLORS['sidebar'])
+        self.style.map('Update.TButton', background=[('active', '#274454')], foreground=[('disabled', '#A1B6CA')])
         self.update_button = ttk.Button(version_row, textvariable=self.update_status,
                                         style='Update.TButton', command=self.update_clicked)
-        self.update_button.pack(side='left', padx=(8, 0))
+        self.update_button.pack(side='right')
         self.manual_update_button = ttk.Button(bottom, text='手动下载 ↗', style='Update.TButton',
                                               command=lambda: webbrowser.open(updater.RELEASE_PAGE))
         main = self.frame(self, 'bg')
-        main.grid(row=0, column=1, sticky='nsew', padx=28, pady=(18, 12) if self.compact else (24, 14))
+        main.grid(row=0, column=1, sticky='nsew', padx=22, pady=(15, 10))
         main.columnconfigure(0, weight=1)
         main.rowconfigure(1, weight=1)
         header = self.frame(main, 'bg')
-        header.grid(row=0, column=0, sticky='ew', pady=(0, 12 if self.compact else 18))
+        header.grid(row=0, column=0, sticky='ew', pady=(0, 14))
         titles = self.frame(header, 'bg')
         titles.pack(side='left')
         self.page_title = self.label(titles, '链接工作台', size=23 if self.compact else 25, bold=True)
         self.page_title.pack(anchor='w')
-        self.label(header, '●  本地工作空间', size=10, color='accent', bg='#E2EBDD', padx=12, pady=7).pack(side='right')
+        self.subtitle = self.label(titles, size=11, color='muted')
+        self.subtitle.pack(anchor='w', pady=(4, 0))
+        self.page_badge = self.label(header, size=10, color='accent', bg=COLORS['pale'], padx=13, pady=7, bold=True)
+        self.page_badge.pack(side='right')
         self.pages = {}
         for name in ('workspace', 'history', 'guide'):
             page = self.frame(main, 'bg')
@@ -258,7 +290,7 @@ class UrlHeatApp(tk.Tk):
         footer.grid(row=2, column=0, sticky='ew', pady=(11, 0))
         self.status_label = self.label(footer, textvariable=self.status, color='muted', size=10, anchor='w', width=1)
         self.status_label.pack(fill='x', expand=True)
-        self.show_page('workspace')
+        self.show_page('classic')
 
     def build_workspace(self, page):
         page.columnconfigure(0, weight=1)
@@ -267,44 +299,42 @@ class UrlHeatApp(tk.Tk):
         self.input_section = top
         top.grid(row=0, column=0, sticky='ew', pady=(0, 10 if self.compact else 16))
         top.columnconfigure(0, weight=1)
-        top.columnconfigure(1, minsize=298)
+        top.columnconfigure(1, minsize=300)
         input_card = self.frame(top)
         input_card.grid(row=0, column=0, sticky='nsew', padx=(0, 16))
         input_card.columnconfigure(0, weight=1)
         input_card.rowconfigure(2, weight=1)
         heading = self.frame(input_card)
         heading.grid(row=0, column=0, sticky='ew', padx=20, pady=(14, 5))
-        self.label(heading, '01', size=10, color='accent', bg=COLORS['pale'], padx=6, pady=3).pack(side='left', padx=(0, 10))
-        self.label(heading, '添加链接', size=14, bold=True).pack(side='left')
+        self.label(heading, '待抓取链接', size=14, bold=True).pack(side='left')
+        self.label(heading, textvariable=self.input_summary, size=10, color='accent', bold=True).pack(side='left', padx=12)
         self.import_button = ttk.Button(heading, text='导入文件 ↗', command=self.choose_input)
         self.import_button.pack(side='right')
-        self.label(input_card, '粘贴链接或分享文案 · 支持 TXT / CSV / Excel', size=10, color='muted').grid(row=1, column=0, sticky='w', padx=20, pady=(0, 12))
         text_frame = self.frame(input_card, 'input', highlightbackground=COLORS['line'], highlightthickness=1)
         text_frame.grid(row=2, column=0, sticky='nsew', padx=20)
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
-        self.input_text = tk.Text(text_frame, height=4 if self.compact else 6, width=20, wrap='word', undo=True,
+        self.input_text = tk.Text(text_frame, height=4 if self.compact else 5, width=20, wrap='word', undo=True,
                                   font=(self.mono_name, 11), padx=12, pady=10, bd=0,
                                   bg=COLORS['input'], fg=COLORS['ink'], insertbackground=COLORS['accent'],
-                                  selectbackground='#D6E7D5', highlightthickness=0)
+                                  selectbackground='#BFE8E2', highlightthickness=0)
         self.input_text.grid(row=0, column=0, sticky='nsew')
         scrollbar = ttk.Scrollbar(text_frame, command=self.input_text.yview)
         scrollbar.grid(row=0, column=1, sticky='ns')
         self.input_text.configure(yscrollcommand=scrollbar.set)
         self.input_text.bind('<<Modified>>', self.on_input_modified)
         self.placeholder = self.label(text_frame, '在这里粘贴链接…\n\n每行一条，也可以直接粘贴一整段分享文案。',
-                                      color='#849187', size=11, justify='left', bg=COLORS['input'])
+                                      color='#8191A3', size=11, justify='left', bg=COLORS['input'])
         self.placeholder.place(x=12, y=12)
         self.placeholder.bind('<Button-1>', lambda _: self.input_text.focus_set())
         tools_row = self.frame(input_card)
         tools_row.grid(row=3, column=0, sticky='ew', padx=14, pady=(5, 2))
-        self.paste_button = ttk.Button(tools_row, text='粘贴剪贴板', style='Quiet.TButton', command=self.paste_clipboard)
+        self.paste_button = ttk.Button(tools_row, text='从剪贴板粘贴', style='Quiet.TButton', command=self.paste_clipboard)
         self.paste_button.pack(side='left')
         self.clean_button = ttk.Button(tools_row, text='整理链接', style='Quiet.TButton', command=self.clean_input)
         self.clean_button.pack(side='left')
         self.clear_button = ttk.Button(tools_row, text='清空', style='Quiet.TButton', command=self.clear_input)
         self.clear_button.pack(side='right')
-        self.label(input_card, textvariable=self.input_summary, color='accent', size=10, bold=True, anchor='w', width=1).grid(row=4, column=0, sticky='ew', padx=20, pady=(0, 3))
         self.input_note_label = self.label(input_card, textvariable=self.input_note, size=9, color='muted', anchor='w', width=1, justify='left', wraplength=480)
         self.input_note_label.grid(row=5, column=0, sticky='ew', padx=20, pady=(0, 12))
         self.input_note_label.bind('<Configure>', lambda e: self.resize_wrapped_label(self.input_note_label, e.width))
@@ -313,7 +343,6 @@ class UrlHeatApp(tk.Tk):
         settings.columnconfigure(0, weight=1)
         title = self.frame(settings)
         title.grid(row=0, column=0, sticky='ew', padx=20, pady=(15, 6))
-        self.label(title, '02', size=10, color='accent', bg=COLORS['pale'], padx=6, pady=3).pack(side='left', padx=(0, 10))
         self.label(title, '抓取设置', size=14, bold=True).pack(side='left')
         self.advanced_button = ttk.Button(title, text='更多', style='Quiet.TButton', command=self.show_settings)
         self.advanced_button.pack(side='right')
@@ -321,9 +350,11 @@ class UrlHeatApp(tk.Tk):
         modes.grid(row=1, column=0, sticky='ew', padx=20)
         self.mode_buttons = []
         for text, mode in (('链接状态 + 互动数据', '1'), ('仅检查链接是否可访问', '0')):
-            radio = ttk.Radiobutton(modes, text=text, variable=self.mode, value=mode)
+            radio = ttk.Radiobutton(modes, text=text, variable=self.mode, value=mode, command=self.refresh_input)
             radio.pack(anchor='w')
             self.mode_buttons.append(radio)
+        self.repair_button = ttk.Checkbutton(modes, text='修复小红书分享链接', variable=self.repair,
+                                             command=self.configure_columns)
         self.line(settings).grid(row=2, column=0, sticky='ew', padx=20, pady=7)
         location = self.frame(settings)
         location.grid(row=3, column=0, sticky='ew', padx=20)
@@ -333,7 +364,7 @@ class UrlHeatApp(tk.Tk):
         self.output_label = self.label(settings, size=10, anchor='w', justify='left', wraplength=250, width=1)
         self.output_label.grid(row=4, column=0, sticky='ew', padx=20, pady=(0, 5))
         self.refresh_output_label()
-        self.resume_button = ttk.Checkbutton(settings, text='继续同一批链接的上次进度', variable=self.resume)
+        self.resume_button = ttk.Checkbutton(settings, text='继续上次进度，跳过已完成项', variable=self.resume)
         self.resume_button.grid(row=5, column=0, sticky='w', padx=20, pady=(3, 5))
         actions = self.frame(settings)
         actions.grid(row=6, column=0, sticky='ew', padx=20, pady=(5, 12))
@@ -352,8 +383,7 @@ class UrlHeatApp(tk.Tk):
         card.rowconfigure(4, weight=1)
         header = self.frame(card)
         header.grid(row=0, column=0, sticky='ew', padx=20, pady=(8, 5) if self.compact else (12, 8))
-        self.label(header, '任务结果', size=14, bold=True).pack(side='left', padx=(0, 16))
-        self.results_tab = ttk.Button(header, text='结果', style='Selected.Tab.TButton', command=lambda: self.show_result_view('results'))
+        self.results_tab = ttk.Button(header, text='抓取结果', style='Selected.Tab.TButton', command=lambda: self.show_result_view('results'))
         self.results_tab.pack(side='left')
         self.logs_tab = ttk.Button(header, text='运行日志', style='Tab.TButton', command=lambda: self.show_result_view('logs'))
         self.logs_tab.pack(side='left')
@@ -363,20 +393,24 @@ class UrlHeatApp(tk.Tk):
         self.export_button.pack(side='right', padx=(0, 8))
         self.focus_button = ttk.Button(header, text='展开结果', style='Quiet.TButton', command=self.toggle_result_focus)
         self.focus_button.pack(side='right', padx=(0, 8))
+        self.share_button = ttk.Button(header, text='复制分享链接', command=self.copy_shares, state='disabled')
         progress_row = self.frame(card)
         progress_row.grid(row=1, column=0, sticky='ew', padx=20)
-        stats = self.frame(progress_row)
-        stats.pack(side='left')
-        for idx, name in enumerate(('已处理', '有数据 / 可访问', '需要关注', '未处理')):
-            item = self.frame(stats)
-            item.pack(side='left', padx=(0, 24))
-            self.label(item, textvariable=self.stat_values[idx], size=21, bold=True, color='warning' if idx == 2 else 'ink').pack(side='left', padx=(0, 7))
+        for idx, (name, color) in enumerate(zip(('已处理', '有数据 / 可访问', '需要关注', '未处理'),
+                                                 ('#3866B5', '#08786B', '#A85C0B', '#66788C'))):
+            progress_row.columnconfigure(idx, weight=1, uniform='stats')
+            item = self.frame(progress_row, 'input')
+            item.grid(row=0, column=idx, sticky='ew', padx=(0, 8))
+            self.frame(item, color, width=3).pack(side='left', fill='y', pady=9)
+            self.label(item, textvariable=self.stat_values[idx], size=18, bold=True, color=color).pack(side='left', padx=(10, 7), pady=7)
             self.label(item, name, size=10, color='muted').pack(side='left')
-        self.label(progress_row, textvariable=self.timer_text, size=10, color='muted').pack(side='right')
+        self.label(progress_row, textvariable=self.timer_text, size=10, color='muted').grid(row=0, column=4, padx=(4, 0))
         bar = self.frame(card)
         bar.grid(row=2, column=0, sticky='ew', padx=20, pady=(6, 6))
-        self.progress = ttk.Progressbar(bar, mode='determinate', maximum=1, value=0)
-        self.progress.pack(side='left', fill='x', expand=True, ipady=0)
+        track = self.frame(bar, height=5)
+        track.pack(side='left', expand=True, fill='x')
+        self.progress = ttk.Progressbar(track, mode='determinate', maximum=1, value=0)
+        self.progress.place(relwidth=1, relheight=1)
         self.label(bar, textvariable=self.progress_text, size=10, color='muted', width=18, anchor='e').pack(side='right', padx=(12, 0))
         filters = self.frame(card)
         filters.grid(row=3, column=0, sticky='ew', padx=20, pady=(0, 6))
@@ -395,14 +429,19 @@ class UrlHeatApp(tk.Tk):
         self.table_area.columnconfigure(0, weight=1)
         self.table_area.rowconfigure(0, weight=1)
         columns = ('index', 'platform', 'url', 'status', 'like', 'comment', 'favorite', 'share', 'view')
+        if CLIENT_HELPER:
+            columns += ('recommend', 'author', 'repaired')
         self.tree = ttk.Treeview(self.table_area, columns=columns, show='headings', selectmode='extended', height=5)
         self.tree.grid(row=0, column=0, sticky='nsew')
         titles = ('#', '平台', '链接', '处理结果', '点赞', '评论', '收藏', '分享', '播放 / 阅读')
         widths = (42, 80, 260, 124, 63, 63, 63, 63, 92)
+        if CLIENT_HELPER:
+            titles += ('推荐', '作者', '分享链接 ↗')
+            widths += (63, 112, 184)
         for col, title, width in zip(columns, titles, widths):
             self.tree.heading(col, text=title, anchor='w')
             self.tree.column(col, width=width, minwidth=width if col != 'url' else 180, stretch=(col == 'url'), anchor='w')
-        for tone, color in (('success', COLORS['ink']), ('warning', COLORS['warning']), ('danger', COLORS['danger']), ('muted', '#89958C')):
+        for tone, color in (('success', COLORS['ink']), ('warning', COLORS['warning']), ('danger', COLORS['danger']), ('muted', '#687D90')):
             self.tree.tag_configure(tone, foreground=color)
         scroll_y = ttk.Scrollbar(self.table_area, command=self.tree.yview)
         scroll_y.grid(row=0, column=1, sticky='ns')
@@ -415,9 +454,9 @@ class UrlHeatApp(tk.Tk):
         self.tree.bind('<Button-3>', self.result_context_menu)
         self.empty_state = self.frame(self.table_area)
         self.empty_state.place(relx=.5, rely=.55, anchor='center')
-        self.empty_title = self.label(self.empty_state, '暂无结果', size=15, bold=True)
+        self.empty_title = self.label(self.empty_state, '等待抓取', size=14, bold=True)
         self.empty_title.pack(pady=(5, 7))
-        self.empty_caption = self.label(self.empty_state, '添加链接后点击“开始抓取”。', color='muted', size=10)
+        self.empty_caption = self.label(self.empty_state, '粘贴或导入链接后，点击“开始抓取”。', color='muted', size=10)
         self.empty_caption.pack(pady=(0, 10))
         self.log_area = self.frame(card)
         self.log_area.grid(row=4, column=0, sticky='nsew', padx=20)
@@ -477,28 +516,68 @@ class UrlHeatApp(tk.Tk):
     def build_guide(self, page):
         card = self.frame(page)
         card.pack(fill='both', expand=True)
-        self.label(card, '操作说明', size=19, bold=True).pack(anchor='w', padx=30, pady=(28, 8))
-        self.label(card, '无需手动配置浏览器驱动。首次抓取时请保持联网。', color='muted').pack(anchor='w', padx=30, pady=(0, 20))
-        sections = [
-            ('01  添加链接', '粘贴链接或分享文案，或导入 TXT、CSV、XLSX。Excel 读取当前工作表所有列的链接与超链接。\n重复链接和输入顺序均保留；相同网址只抓取一次，结果填回每一行。'),
-            ('02  选择范围，开始抓取', '需要点赞、评论等数据时，选择“链接状态 + 互动数据”；只筛查可访问性时，选择“仅检查链接”。\n暂停时点击“停止”，等待当前页面结束和结果保存后即可关闭。'),
-            ('小红书：无头初查，异常链接复核',
-             '第一轮使用无头浏览器；仅访问受限和需验证的链接，再用日常 Chrome 集中复核，复核时可能需要保持 Chrome 在前台。\n首次请加载安装包内的“Chrome扩展”，或从下方按钮取得扩展；复核开始后点击扩展中的“连接抓取工具”。'
-             if platform.system() == 'Windows' else
-             '第一轮使用无头浏览器；仅访问受限和需验证的链接，再用已登录的 Chrome 集中复核，复核时可能需要保持 Chrome 在前台。\n请勾选 Chrome 菜单“显示 → 开发者 → 允许 Apple 事件中的 JavaScript”；首次复核时允许本工具控制 Chrome。'),
-            ('03  查看与导出', '结果表和进度实时更新。“需要关注”显示验证、受限、删除、失败及不支持的链接。\nExcel 保留序号、链接、链接状态及五项互动数据，行数和链接顺序与输入一致。'),
-            ('结果状态', '数值为 0 或未获取的指标显示为“—”，导出 Excel 时留空。“已删除”和“暂无互动数据”不计入需要关注。\n“需验证 / 访问受限”需要人工核实；“不支持”表示本工具没有判断该链接是否有效。'),
-            ('继续任务与本机记录', '任务记录保留每批链接及其进度。载入同一批链接后，保持“继续上次进度”即可跳过已完成项。\n想获取更新的互动数，请取消“继续上次进度”，重新抓取；每个任务独立保存进度。'),
-        ]
-        for title, text in sections:
-            self.line(card).pack(fill='x', padx=30, pady=(0, 12))
-            self.label(card, title, size=12, bold=True).pack(anchor='w', padx=30, pady=(0, 6))
-            self.label(card, text, size=10, color='muted', justify='left', anchor='w', wraplength=800).pack(anchor='w', padx=30, pady=(0, 16))
-            if title.startswith('小红书') and platform.system() == 'Windows':
-                ttk.Button(card, text='打开 Chrome 扩展文件夹', command=self.open_chrome_extension,
-                           style='Quiet.TButton').pack(anchor='w', padx=30, pady=(0, 12))
-        shortcut = '⌘' if platform.system() == 'Darwin' else 'Ctrl'
-        self.label(card, f'快捷键   {shortcut} O 导入文件     ·     {shortcut} Enter 开始抓取     ·     {shortcut} Shift S 另存结果', size=10, color='accent').pack(anchor='w', padx=30, pady=(0, 15))
+        topics = {
+            '快速上手': [
+                ('选择入口', '常规网页用「链接工作台」。同一张表里有公众号、视频号、小红书和其他平台时，选「混合工作台」。单独处理笔记或微信链接可用对应专页。'),
+                ('添加链接', '粘贴分享文案或 Excel 链接列，也可以导入 TXT、CSV、XLSX。工作簿读取当前工作表中所有列的链接和超链接。专页只抓对应平台。其他平台链接也保留原行，标记为“非本平台”。'),
+                ('抓取与导出', '选择需要的互动数据或只查状态，更改保存目录后点“开始抓取”。完成后自动生成 Excel，包含原始链接和序号。选择结果行查看说明，双击链接打开原文。'),
+                ('键盘快捷键', '⌘ O   导入文件          ⌘ Enter   开始抓取          ⌘ Shift S   另存结果'),
+            ],
+            '工作台': [
+                ('链接工作台', '沿用原版浏览器模式。头条、抖音、微博等由无头 Chrome 处理，首次使用需联网准备驱动。“处理速度”可以调整头条并发数。视频号请用微信或混合工作台。'),
+                ('小红书网页复核', '原版工作台先使用无头浏览器。遇到访问受限或验证时，使用已登录的 Chrome 复核。请在 Chrome 的“显示 → 开发者”中允许 Apple 事件中的 JavaScript，并按系统提示授权。'),
+                ('混合工作台', '先集中处理公众号和视频号，再用应用宝处理小红书，最后处理网页。各组依次运行，组内逐条抓取。表格始终按输入位置回填，不用先排序。'),
+                ('重复链接', '相同网址默认抓取一次并填回所有重复行。开启小红书链接修复后，每次出现的笔记单独处理，按行保存进度。'),
+            ],
+            '小红书': [
+                ('准备客户端', '在腾讯应用宝 Mac 版中安装并打开安卓版小红书，建议先登录并停留在首页。支持笔记长链和 xhslink.cn、xhslink.com 官方短链。'),
+                ('修复分享链接', '勾选“修复小红书分享链接”，程序会从笔记的分享面板复制官方链接，再展开核对笔记。请开启应用宝剪贴板同步，处理时不要复制其他内容。只需要修复时，选择“只检查状态”并保留修复勾选。'),
+                ('使用修复结果', '双击分享链接打开，或用“复制分享链接”复制选中行。未选中时复制全部，缺失行留空。Excel 另存分享链接、展开链接和分享文案。“待核验”表示已复制但尚未核对成功。'),
+                ('遇到验证', '先在安卓小红书中完成验证或登录并返回首页，再从任务记录续跑。已删除的笔记不会生成分享链接。'),
+            ],
+            '微信': [
+                ('选择窗口', '登录电脑版微信，打开「搜一搜」内容窗口，收起网址输入框。首次按系统提示允许控制微信，选中带标签栏的内容窗口，按预览放大并标记顶部放大镜。'),
+                ('抓取期间', '保持微信窗口在前台，不要点击、切换标签或操作剪贴板。应用会逐条打开链接并清理本条新增的标签。保留原来的搜一搜标签。'),
+                ('阅读结果', '公众号文章和视频号均读取点赞、分享、推荐、评论。对应位置只显示按钮文字时记 0，无法辨认留空。删除、隐私限制、账号注销和违规禁播会在说明中注明。'),
+                ('窗口变化', '本次运行期间会复用选择。更换窗口或标签栏布局后，可点“重选微信窗口”。若授权刚刚变更，退出并重新打开软件再试。'),
+            ],
+            '续跑与更新': [
+                ('继续上次进度', '在任务记录中载入任务，保持原有处理选项并点击开始。检查失败、需验证和未处理的行会重试。如需刷新全部数据，请取消“继续上次进度”。'),
+                ('停止与多选', '停止后等待当前操作完成并保存。勾选多个任务后点击“载入任务 / 继续处理”，软件按记录顺序执行。停止、任务中断或保存失败时取消后续队列。'),
+                ('本机数据', '任务记录、日志、分享参数和结果保存在本机，请按需保管。删除任务默认保留 Excel，勾选同时删除才会移除对应文件。'),
+                ('更新软件', '左下角显示版本和更新状态。点击“更新”后，软件下载并校验安装包，等待任务保存后再重启。0.8.0 适用于 Apple Silicon Mac，需 macOS 15.2 或更高版本。'),
+            ],
+        }
+        if not IS_MAC:
+            topics = {'浏览器抓取': [('添加链接', '粘贴或导入 TXT、CSV、XLSX，选择处理模式后开始抓取。'),
+                                   ('小红书', '用 Chrome 加载下方扩展。复核时点击扩展中的“连接抓取工具”。'),
+                                   ('继续处理', topics['续跑与更新'][0][1])]}
+        tabs = self.frame(card)
+        tabs.pack(fill='x', padx=24, pady=(22, 12))
+        content = self.frame(card)
+        content.pack(fill='both', expand=True, padx=28, pady=(4, 18))
+        buttons = {}
+
+        def select(name):
+            for key, button in buttons.items():
+                button.configure(style='Selected.Tab.TButton' if key == name else 'Tab.TButton')
+            for widget in content.winfo_children():
+                widget.destroy()
+            for i, (title, body) in enumerate(topics[name], 1):
+                self.line(content).pack(fill='x', pady=(6, 12))
+                line = self.frame(content)
+                line.pack(fill='x')
+                self.label(line, f'{i:02}', color='accent', bold=True, size=12).pack(side='left', padx=(0, 12))
+                self.label(line, title, bold=True, size=14).pack(side='left')
+                self.label(content, body, size=12, color='muted', anchor='w', justify='left',
+                           wraplength=725).pack(fill='x', padx=(31, 0), pady=(6, 14))
+            if not IS_MAC:
+                ttk.Button(content, text='打开 Chrome 扩展文件夹', command=self.open_chrome_extension).pack(anchor='w')
+
+        for name in topics:
+            buttons[name] = ttk.Button(tabs, text=name, command=lambda n=name: select(n))
+            buttons[name].pack(side='left', padx=(0, 6))
+        select(next(iter(topics)))
 
     def open_chrome_extension(self):
         destination = self.data_dir / 'Chrome扩展'
@@ -508,11 +587,102 @@ class UrlHeatApp(tk.Tk):
         except OSError as exc:
             messagebox.showerror('无法准备 Chrome 扩展', str(exc), parent=self)
 
+    def record_workspace(self, record):
+        if not self.clients:
+            return 'classic'
+        name = record.get('workspace')
+        if name in WORKSPACES:
+            return name
+        # Local preview tasks used native signatures before workspaces were recorded.
+        if record['signature'] != engine.opt_signature(record['links'], record['mode']):
+            if record['signature'] == engine.opt_signature(record['links'], record['mode'], native=True):
+                return 'mixed'
+        return 'classic'
+
+    def switch_workspace(self, name):
+        if self.result_focus:
+            self.toggle_result_focus()
+        self.drafts[self.workspace] = (self.input_text.get('1.0', 'end-1c'), self.mode.get(),
+                                       self.resume.get(), self.repair.get(), self.task)
+        self.workspace = name
+        text, mode, resume, repair, task = self.drafts.pop(name, ('', '1', True, name == 'xhs', None))
+        if task and self.store.directory(task).is_dir():
+            self.load_history_record(task)
+        else:
+            self.task = None
+            self.results, self.run_links, self.log_lines = {}, [], []
+            self.output_path, self.export_saved = None, False
+            self.timer_text.set('')
+            self.log_text.configure(state='normal')
+            self.log_text.delete('1.0', 'end')
+            self.log_text.configure(state='disabled')
+            self.update_stats()
+        self.mode.set(mode)
+        self.resume.set(resume)
+        self.repair.set(repair)
+        self.set_input(text)
+        self.search.set('')
+        self.show_result_view('results')
+        self.set_filter('全部')
+        self.notice('就绪 · ' + WORKSPACES[name][0])
+        self.detail_text.set('选择一条结果查看说明，双击链接打开原文。')
+
+    def configure_columns(self):
+        columns = ['index', 'platform', 'url', 'status']
+        if self.workspace == 'wechat':
+            columns += ['like', 'share', 'recommend', 'comment']
+        elif self.workspace == 'xhs':
+            columns += ['author', 'like', 'favorite', 'comment']
+        else:
+            columns += ['like', 'comment', 'favorite', 'share', 'view']
+            if self.workspace == 'mixed':
+                columns += ['recommend', 'author']
+        if self.workspace in ('mixed', 'xhs') and (self.repair.get() or (self.task and self.task.get('repair'))):
+            columns.insert(4, 'repaired')
+            self.share_button.pack(side='right', padx=(0, 8))
+        else:
+            self.share_button.pack_forget()
+        if tuple(self.tree['displaycolumns']) != tuple(columns):
+            self.tree.configure(displaycolumns=columns)
+            other_width = sum(self.tree.column(c, 'width') for c in columns if c != 'url')
+            self.tree.column('url', width=max(180, self.tree.winfo_width() - other_width - 3))
+        self.mode_buttons[1].configure(text='只检查状态，仍修复链接' if self.repair.get() else '只检查状态')
+        self.refresh_input()
+
     def show_page(self, name):
-        self.current_page = name
-        self.pages[name].tkraise()
-        titles = dict(workspace='链接工作台', history='任务记录', guide='使用指南')
-        self.page_title.configure(text=titles[name])
+        if name == 'workspace':
+            name = self.workspace
+        if name in WORKSPACES:
+            if name != self.workspace:
+                if self.running or (self.task and not self.export_saved):
+                    self.notice('请先等待当前任务保存，或另存结果后再切换工作台。', 'warning')
+                    return
+                self.switch_workspace(name)
+            if name in ('mixed', 'xhs'):
+                self.repair_button.pack(anchor='w')
+            else:
+                self.repair_button.pack_forget()
+            if name == 'xhs':
+                self.advanced_button.pack_forget()
+            else:
+                if name == 'classic':
+                    self.advanced_button.configure(text='处理速度', command=self.show_settings)
+                else:
+                    self.advanced_button.configure(text='重选微信窗口', command=self.reset_wechat)
+                self.advanced_button.pack(side='right')
+            self.placeholder.configure(text={
+                'classic': '粘贴网页链接或分享文案…\n\n支持 TXT、CSV 和 Excel 文件',
+                'mixed': '在这里粘贴多个平台的链接…\n\n无需排序，结果会填回原来的位置',
+                'wechat': '粘贴公众号文章或视频号链接…\n\n可混合输入短链和长链',
+                'xhs': '粘贴小红书笔记链接或分享文案…\n\n支持官方短链和笔记长链',
+            }[name])
+            self.configure_columns()
+        self.current_page = 'workspace' if name in WORKSPACES else name
+        self.pages[self.current_page].tkraise()
+        title, subtitle, badge = PAGES[name]
+        self.page_title.configure(text=title)
+        self.subtitle.configure(text=subtitle)
+        self.page_badge.configure(text=badge)
         for key, button in self.nav_buttons.items():
             button.configure(style='Active.Nav.TButton' if key == name else 'Nav.TButton')
         if name == 'history':
@@ -564,6 +734,8 @@ class UrlHeatApp(tk.Tk):
         else:
             self.placeholder.place(x=12, y=12)
         batch = parse_links(raw)
+        scope = SCOPES.get(self.workspace)
+        skipped = sum(client_for(url) != scope for url in batch.links) if scope else 0
         platform_count = len([key for key in batch.platforms if key != '不支持'])
         summary = f'{len(batch.links)} 条链接'
         if platform_count:
@@ -575,14 +747,26 @@ class UrlHeatApp(tk.Tk):
         self.input_summary.set(summary)
         known = ' / '.join(f'{name} {count}' for name, count in batch.platforms.most_common(5))
         note = known or '支持从分享文案中提取网址，也可以直接粘贴 Excel 单元格。'
+        if skipped:
+            note = f'其他平台 {skipped} 条将保留原行。全部抓取请选混合工作台。'
+        elif self.workspace == 'classic' and batch.platforms['视频号']:
+            note = '视频号需要在微信或混合工作台抓取。'
+        elif self.workspace == 'mixed':
+            if batch.platforms['小红书']:
+                note += '  ·  请打开应用宝中的小红书'
+            if batch.platforms['微信公众号'] or batch.platforms['视频号']:
+                note += '  ·  请打开微信「搜一搜」'
+        elif self.workspace == 'xhs' and self.repair.get():
+            note = '请开启应用宝剪贴板同步。修复期间请勿复制其他内容。'
         if batch.ignored_lines:
             note += f'  ·  跳过 {batch.ignored_lines} 行非网址内容'
         if batch.unsupported:
             note += '  ·  不支持的网址会保留并标注'
         self.input_note.set(note)
         if not self.running:
-            self.start_button.configure(state='normal' if batch.links else 'disabled',
-                                        text=f'开始抓取 {len(batch.links)} 条  →' if batch.links else '开始抓取  →')
+            action = '开始修复' if self.workspace == 'xhs' and self.repair.get() and self.mode.get() == '0' else '开始抓取'
+            self.start_button.configure(state='normal' if len(batch.links) > skipped else 'disabled',
+                                        text=f'{action}  {len(batch.links) - skipped} 条   →' if batch.links else f'{action}   →')
         return batch
 
     def set_input(self, text):
@@ -666,6 +850,11 @@ class UrlHeatApp(tk.Tk):
             self.refresh_output_label()
             self.save_preferences()
 
+    def reset_wechat(self):
+        if not self.running and self.clients:
+            self.clients.close()
+            self.notice('已清除窗口选择，下次抓取微信链接时可重新选择并标记放大镜。', 'accent')
+
     def show_settings(self):
         if self.running:
             return
@@ -692,7 +881,7 @@ class UrlHeatApp(tk.Tk):
         self.input_text.configure(state=state)
         for widget in [self.import_button, self.paste_button, self.clear_button, self.clean_button,
                        self.advanced_button, self.output_button, self.resume_button, self.history_load_button,
-                       self.history_delete_button,
+                       self.history_delete_button, self.repair_button, self.share_button,
                        *self.mode_buttons]:
             widget.configure(state=state)
         if value:
@@ -715,8 +904,14 @@ class UrlHeatApp(tk.Tk):
             return
         output_dir = Path(self.output_path_var.get()).expanduser()
         mode = self.mode.get()
+        clients = self.clients if self.workspace != 'classic' else None
+        scope = SCOPES.get(self.workspace)
+        if scope and not any(client_for(url) == scope for url in batch.links):
+            self.notice(f'未找到{scope}链接，其他平台可在混合工作台抓取。', 'warning')
+            return
+        repair = self.repair.get() and self.workspace in ('mixed', 'xhs')
         try:
-            workers = int(self.toutiao_workers.get())
+            workers = 1 if clients else int(self.toutiao_workers.get())
             if workers not in (1, 2, 3):
                 raise ValueError('处理速度应为 1、2 或 3')
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -725,12 +920,12 @@ class UrlHeatApp(tk.Tk):
             self.data_dir.mkdir(parents=True, exist_ok=True)
             if not remove_legacy_captcha_credentials(self.data_dir / 'yzm.txt'):
                 raise OSError('无法清理旧版验证码配置')
-            signature = engine.opt_signature(batch.links, mode)
+            signature = engine.opt_signature(batch.links, mode, native=bool(clients), repair=repair, scope=scope)
             previous = self.store.latest_checkpoint(signature) if self.resume.get() else None
             if self.resume.get() and self.task and self.task.get('signature') == signature:
                 checkpoint = self.store.directory(self.task) / '链接判断结果_进行中.json'
                 previous = checkpoint if checkpoint.is_file() else None
-            record = self.store.create(batch.links, mode, signature, output_dir)
+            record = self.store.create(batch.links, mode, signature, output_dir, workspace=self.workspace, repair=repair)
             task_dir = self.store.directory(record)
             write_private_file(task_dir / 'urls.txt', '\n'.join(batch.links) + '\n')
             write_private_file(task_dir / 'settings.txt', f'只判断链接or抓取互动数和链接判断(0/1):{mode}\n')
@@ -760,8 +955,8 @@ class UrlHeatApp(tk.Tk):
         self.set_running(True)
         self.update_stats()
         self.progress_text.set(f'准备中 · 0 / {len(batch.links)}')
-        self.notice('正在准备浏览器；首次使用可能需要下载组件，请保持联网。', 'accent')
-        self.detail_text.set('结果将逐条更新；数值为 0 或未获取的指标显示为“—”，导出 Excel 时留空。')
+        self.notice('正在将链接按平台分组，结果将按原位置回填…' if clients else '正在准备浏览器；首次使用可能需要下载组件，请保持联网。', 'accent')
+        self.detail_text.set('结果按原顺序回填，点击任意一行查看说明。' if clients else '结果将逐条更新；数值为 0 或未获取的指标显示为“—”，导出 Excel 时留空。')
         self.append_log(f'新任务：{len(batch.links)} 条链接；{"继续上次进度" if self.resume.get() else "重新抓取全部"}。')
         engine.OPT_BASE_DIR = task_dir
         os.environ.setdefault('SE_CACHE_PATH', str(self.data_dir / 'selenium-cache'))
@@ -770,14 +965,14 @@ class UrlHeatApp(tk.Tk):
                 '--toutiao-workers', str(workers), '--douyin-workers', '1', '--other-workers', '1', '--checkpoint-every', '10']
         if self.resume.get():
             args.append('--resume')
-        self.worker_thread = threading.Thread(target=self.run_engine, args=(args,), daemon=True)
+        self.worker_thread = threading.Thread(target=self.run_engine, args=(args, clients, repair, scope), daemon=True)
         self.worker_thread.start()
 
-    def run_engine(self, args):
+    def run_engine(self, args, clients, repair, scope):
         writer = QueueWriter(self.events)
         try:
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
-                return_code = engine.opt_main(args, on_event=lambda kind, payload: self.events.put((kind, payload)))
+                return_code = engine.opt_main(args, client_session=clients, repair=repair, scope=scope, on_event=lambda kind, payload: self.events.put((kind, payload)))
             self.events.put(('done', return_code))
         except Exception as exc:
             self.events.put(('fatal', f'{type(exc).__name__}: {exc}'))
@@ -787,7 +982,7 @@ class UrlHeatApp(tk.Tk):
         if self.running and not self.stopping:
             self.stopping = True
             engine.OPT_STOP_EVENT.set()
-            self.notice('正在停止：等待当前浏览器操作结束，然后保存已完成结果。', 'warning')
+            self.notice('正在停止，等待当前操作结束后保存已完成结果。', 'warning')
             self.stop_button.configure(state='disabled', text='停止中')
             self.start_button.configure(text='正在停止…')
 
@@ -930,6 +1125,8 @@ class UrlHeatApp(tk.Tk):
         return selected
 
     def update_result_actions(self):
+        self.share_button.configure(state='normal' if not self.running and any(
+            row.get('分享链接') for row in self.results.values()) else 'disabled')
         self.open_button.configure(state='normal' if self.export_saved and self.output_path and self.output_path.is_file() else 'disabled')
         self.export_button.configure(state='normal' if self.run_links else 'disabled')
         self.retry_button.configure(state='normal' if not self.running and self.retry_candidates() else 'disabled')
@@ -940,10 +1137,12 @@ class UrlHeatApp(tk.Tk):
         links = self.retry_candidates()
         if not links:
             return
-        self.set_input('\n'.join(links))
+        self.set_input('\n'.join(self.run_links))
         self.mode.set(self.run_mode)
-        self.resume.set(False)
-        self.notice(f'已载入 {len(links)} 条待处理链接。建议稍后点击开始，避免连续请求触发平台限制。', 'warning')
+        self.repair.set(bool(self.task and self.task.get('repair')))
+        self.configure_columns()
+        self.resume.set(True)
+        self.notice(f'已保留原任务全部行，点击开始将重试 {len(links)} 条待处理链接。', 'warning')
         self.input_text.focus_set()
 
     def set_filter(self, value):
@@ -968,11 +1167,18 @@ class UrlHeatApp(tk.Tk):
             if self.current_filter == '已获取数据' and info.tone != 'success':
                 continue
             platform_label = platform_name(url)
-            if search and search not in f'{url} {platform_label} {info.label}'.lower():
+            share = row.get('分享链接', '')
+            if search and search not in f'{url} {platform_label} {info.label} {share} {row.get("作者", "")}'.lower():
                 continue
             iid = str(index)
             visible.append(iid)
-            values = (index, platform_label, url, info.label, *(metric_text(row.get(key)) for key in METRICS))
+            if row.get('抓取方式'):
+                metrics = tuple(row.get(key) or '—' for key in METRICS)
+            else:
+                metrics = tuple(metric_text(row.get(key)) for key in METRICS)
+            values = (index, platform_label, url, info.label, *metrics)
+            if CLIENT_HELPER:
+                values += (row.get('推荐') or '—', row.get('作者') or '—', share or '—')
             fingerprint = (values, info.tone)
             if not self.tree.exists(iid):
                 self.tree.insert('', 'end', iid=iid, values=values, tags=(info.tone,))
@@ -989,8 +1195,8 @@ class UrlHeatApp(tk.Tk):
         if visible:
             self.empty_state.place_forget()
         else:
-            self.empty_title.configure(text='没有符合条件的结果' if self.run_links else '暂无结果')
-            self.empty_caption.configure(text='请调整筛选或搜索内容。' if self.run_links else '添加链接后点击“开始抓取”。')
+            self.empty_title.configure(text='没有符合条件的结果' if self.run_links else '等待抓取')
+            self.empty_caption.configure(text='请调整筛选或搜索内容。' if self.run_links else '粘贴或导入链接后，点击“开始抓取”。')
             self.empty_state.place(relx=.5, rely=.55, anchor='center')
 
     def show_result_view(self, name):
@@ -1014,7 +1220,7 @@ class UrlHeatApp(tk.Tk):
             self.focus_button.configure(text='展开结果')
 
     def selected_urls(self):
-        return [self.run_links[int(iid) - 1] for iid in self.tree.selection() if 0 < int(iid) <= len(self.run_links)]
+        return [self.run_links[i - 1] for i in sorted(map(int, self.tree.selection())) if 0 < i <= len(self.run_links)]
 
     def on_result_selected(self, _=None):
         selected = self.tree.selection()
@@ -1026,9 +1232,28 @@ class UrlHeatApp(tk.Tk):
         if event is not None and hasattr(event, 'y') and event.type == tk.EventType.ButtonPress:
             if self.tree.identify_region(event.x, event.y) not in ('cell', 'tree'):
                 return
+            column = self.tree.identify_column(event.x)
+            if column and self.tree.column(column, 'id') == 'repaired':
+                iid = self.tree.identify_row(event.y)
+                share = self.results.get(int(iid), {}).get('分享链接', '') if iid else ''
+                if valid_url(share):
+                    webbrowser.open(share)
+                return
         urls = self.selected_urls()
         if urls and valid_url(urls[0]):
             webbrowser.open(urls[0])
+
+    def copy_shares(self):
+        if self.running:
+            return
+        indices = sorted(map(int, self.tree.selection())) or range(1, len(self.run_links) + 1)
+        links = [self.results.get(i, {}).get('分享链接', '') for i in indices]
+        if not any(links):
+            self.notice('当前范围没有可复制的分享链接。', 'warning')
+            return
+        self.clipboard_clear()
+        self.clipboard_append('\n'.join(links))
+        self.notice(f'已复制 {sum(map(bool, links))} 条分享链接，共 {len(links)} 行，缺失位置保留空行。', 'accent')
 
     def copy_selected(self):
         urls = self.selected_urls()
@@ -1085,7 +1310,7 @@ class UrlHeatApp(tk.Tk):
             return
         try:
             snapshot = {index: dict(row) for index, row in self.results.items()}
-            write_result_workbook(path, snapshot, self.run_links, self.run_mode)
+            write_result_workbook(path, snapshot, self.run_links, self.run_mode, repair=bool(self.task and self.task.get('repair')))
             if self.task:
                 self.store.register_export(self.task, path)
             if not self.running and not self.export_saved:
@@ -1115,7 +1340,8 @@ class UrlHeatApp(tk.Tk):
             if record.get('saved') and not Path(record.get('output', '')).is_file():
                 state = '结果文件已移动'
             self.history_tree.insert('', 'end', iid=record['id'], values=(record['created_at'],
-                '链接 + 互动数据' if record['mode'] == '1' else '仅检查链接', record['total'], record['completed'], state, '☐'))
+                WORKSPACES[self.record_workspace(record)][0] + (' · 互动' if record['mode'] == '1' else ' · 状态')
+                + (' + 修复' if record.get('repair') else ''), record['total'], record['completed'], state, '☐'))
         self.history_tree.selection_set([key for key in selected if key in self._history_records])
         self.sync_history_checks()
         if records:
@@ -1217,6 +1443,9 @@ class UrlHeatApp(tk.Tk):
         except (OSError, ValueError, RuntimeError) as exc:
             self.notice(f'删除失败：{exc}', 'danger')
             return
+        for name, draft in list(self.drafts.items()):
+            if draft[-1] and draft[-1]['id'] in result['deleted']:
+                self.drafts.pop(name)
         if self.task and self.task['id'] in result['deleted']:
             if self.refresh_input().links == self.run_links:
                 self.set_input('')
@@ -1262,7 +1491,11 @@ class UrlHeatApp(tk.Tk):
             self.notice(f'正在批量继续处理 · 后续还有 {len(self._history_queue)} 个任务；点击停止可取消后续处理。', 'accent')
 
     def load_history_record(self, record):
+        target = self.record_workspace(record)
+        if target != self.workspace:
+            self.switch_workspace(target)
         self.task = record
+        self.repair.set(bool(record.get('repair')))
         self.run_links = list(record['links'])
         self.run_mode = record['mode']
         self.results = self.store.results(record)
@@ -1393,6 +1626,8 @@ class UrlHeatApp(tk.Tk):
         self.destroy()
 
     def destroy(self):
+        if self.clients:
+            self.clients.close()
         # Cancel Tcl timers before destroying widgets, including queued render jobs.
         with contextlib.suppress(tk.TclError):
             for timer in self.tk.splitlist(self.tk.call('after', 'info')):
@@ -1408,6 +1643,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.smoke_test:
         from runtime_smoke import run_smoke_test
-        run_smoke_test(UrlHeatApp, args.smoke_test)
+        run_smoke_test(UrlHeatApp, args.smoke_test, integrated=bool(CLIENT_HELPER))
     else:
         UrlHeatApp(data_dir=args.data_dir, output_dir=args.output_dir).mainloop()

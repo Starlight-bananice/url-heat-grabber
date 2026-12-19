@@ -21,6 +21,8 @@ from openpyxl.utils import get_column_letter
 METRICS = ('点赞', '评论/回复', '收藏', '分享/转发', '播放/阅读')
 HEADERS = ('链接', '链接状态', *METRICS)
 EXPORT_HEADERS = ('序号', *HEADERS)
+CLIENT_COLUMNS = ('推荐', '作者', '抓取方式', '说明')
+SHARE_COLUMNS = ('分享链接', '展开链接', '分享文案')
 PLATFORMS = (
     ('tieba.baidu.com', '百度贴吧'), ('mp.weixin.qq.com', '微信公众号'),
     ('douyin.com', '抖音'), ('iesdouyin.com', '抖音'), ('www.toutiao.com', '今日头条'),
@@ -40,7 +42,11 @@ HEADER_WORDS = {'链接', '网址', 'url', 'urls', 'link', 'links', '标题', '�
 
 def platform_name(url):
     try:
-        host = (urlsplit(url).hostname or '').lower().rstrip('.')
+        parts = urlsplit(url)
+        host = (parts.hostname or '').lower().rstrip('.')
+        if ((host == 'weixin.qq.com' and parts.path.startswith('/sph/') and len(parts.path) > 5)
+                or (host == 'channels.weixin.qq.com' and parts.path not in ('', '/'))):
+            return '视频号'
     except ValueError:
         return '不支持'
     for domain, name in PLATFORMS:
@@ -79,6 +85,7 @@ def parse_links(text, deduplicate=False):
         if not line:
             continue
         candidates = []
+        line = re.sub(r'[，。；、！？（）【】]+(?=https?://)', ' ', line, flags=re.I)
         for match in URL_PATTERN.findall(line):
             url = match.rstrip(TRAILING_PUNCTUATION)
             for opening, closing in (('(', ')'), ('[', ']'), ('{', '}')):
@@ -142,21 +149,34 @@ def describe_result(row, mode='1'):
     status = str(row.get('链接状态') or '').strip()
     if status == '未处理':
         return ResultInfo('未处理', 'muted', False, '本次尚未处理；载入原任务后可继续。')
+    if status == '非本平台':
+        return ResultInfo(status, 'muted', False, '原位置已保留，使用混合工作台可同时抓取多个平台。')
+    if status == '已失效':
+        return ResultInfo(status, 'muted', False, row.get('说明') or '平台提示该内容当前无法查看。')
     if status == '已删除':
-        return ResultInfo('已删除', 'muted', False, '页面明确提示内容不存在，或内容链接已跳回首页；可打开原网页复核。')
+        return ResultInfo('已删除', 'muted', False, row.get('说明') or '页面明确提示内容不存在，或内容链接已跳回首页；可打开原网页复核。')
     explanations = {
         '不支持': ('muted', '当前解析器暂不支持此网址，未判断它是否有效；可双击打开原网页核实。'),
         '需验证': ('warning', '请在浏览器中核实页面；部分平台验证无法由自动抓取完成。'),
         '访问受限': ('warning', '平台限制了本次访问；建议稍后再试或手动核实，不代表链接已删除。'),
         '处理失败': ('danger', '本次浏览器或网络处理失败；请查看运行日志，稍后只重试这些链接。'),
     }
+    if row.get('说明'):
+        tone = explanations.get(status, ('warning', ''))[0]
+        return ResultInfo(status, tone, True, row['说明'])
     if status in explanations:
         tone, hint = explanations[status]
         return ResultInfo(status, tone, True, hint)
     if status and status != '正常':
         return ResultInfo(status, 'warning', True, '页面返回了异常状态；建议双击打开原网页核实。')
+    if row.get('分享链接'):
+        return ResultInfo('已修复链接', 'success', False, '已取得并核对小红书官方分享链接，双击分享链接可打开。')
     if mode == '0':
         return ResultInfo('可访问', 'success', False, '页面可访问；本次选择了仅检查链接，未抓取互动数。')
+    if row.get('抓取方式') and any(row.get(key) for key in (*METRICS, '推荐')):
+        hint = ('微信用按钮文字代替的零值记为 0，无法辨认的数值留空。' if row['抓取方式'] == '微信'
+                else '已读取客户端互动数据，明确显示的 0 原样保留。')
+        return ResultInfo('已获取数据', 'success', False, hint)
     if any(row.get(key) is not None and str(row.get(key)).strip() != '' for key in METRICS):
         return ResultInfo('已获取数据', 'success', False, '已获取页面公开互动数据；数值为 0 或未获取的指标显示为“—”，导出 Excel 时留空。')
     return ResultInfo('暂无互动数据', 'muted', False, '页面可访问，但未读取到公开互动数。')
@@ -200,11 +220,11 @@ class TaskStore:
                 continue
         return sorted(records, key=lambda item: (item.get('created_at', ''), item.get('created_ns', 0)), reverse=True)
 
-    def create(self, links, mode, signature, output_dir):
+    def create(self, links, mode, signature, output_dir, *, workspace='classic', repair=False):
         stamp = time.strftime('%Y-%m-%d %H:%M:%S')
         task_id = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
         record = dict(id=task_id, created_at=stamp, created_ns=time.time_ns(), links=links, mode=mode,
-                      signature=signature, total=len(links), completed=0,
+                      signature=signature, workspace=workspace, repair=repair, total=len(links), completed=0,
                       state='准备中', saved=False,
                       output=str(Path(output_dir).expanduser().absolute() / f'链接热度结果_{task_id}.xlsx'),
                       exports=[])
@@ -319,22 +339,30 @@ class TaskStore:
         return dict(deleted=deleted, removed_files=removed_files, kept_files=kept_files, errors=errors)
 
 
-def write_result_workbook(path, results, urls=None, mode='1'):
+def write_result_workbook(path, results, urls=None, mode='1', *, repair=False):
     """Export every input row, with explicit unprocessed states and useful formatting."""
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = '抓取结果'
-    sheet.append(EXPORT_HEADERS)
+    repair = repair or any('分享链接' in row for row in results.values())
+    has_clients = repair or any(row.get('抓取方式') for row in results.values())
+    headers = HEADERS + CLIENT_COLUMNS if has_clients else HEADERS
+    if repair:
+        headers += SHARE_COLUMNS
+    sheet.append(('序号', *headers))
     indices = range(1, len(urls) + 1) if urls is not None else sorted(results)
     for index in indices:
         row = results.get(index, {'链接': urls[index - 1], '链接状态': '未处理'} if urls else {})
         row = dict(row)
         if urls is not None:
             row['链接'] = urls[index - 1]
-        for metric in METRICS:
-            if is_zero_metric(row.get(metric)):
-                row[metric] = None
-        values = (index, *(row.get(header, '') for header in HEADERS))
+        if not row.get('抓取方式'):
+            for metric in METRICS:
+                if is_zero_metric(row.get(metric)):
+                    row[metric] = None
+            if has_clients and index in results and row.get('链接状态') not in ('不支持', '非本平台', '未处理'):
+                row['抓取方式'] = '无头浏览器'
+        values = (index, *(row.get(header, '') for header in headers))
         sheet.append(values)
         for cell in sheet[sheet.max_row]:
             # Prevent spreadsheet formula interpretation of values supplied by a webpage.
@@ -344,16 +372,21 @@ def write_result_workbook(path, results, urls=None, mode='1'):
             cell.alignment = Alignment(vertical='center', wrap_text=False)
             if index % 2 == 0:
                 cell.fill = PatternFill('solid', fgColor='F2F7F4')
-        url_cell = sheet.cell(sheet.max_row, 2)
-        if valid_url(str(url_cell.value or '')):
-            url_cell.hyperlink = url_cell.value
-            url_cell.font = Font(name='Microsoft YaHei', size=11, color='226B57', underline='single')
+        for field in (('链接', '分享链接', '展开链接') if repair else ('链接',)):
+            url_cell = sheet.cell(sheet.max_row, headers.index(field) + 2)
+            if valid_url(str(url_cell.value or '')):
+                url_cell.hyperlink = url_cell.value
+                url_cell.font = Font(name='Microsoft YaHei', size=11, color='226B57', underline='single')
         sheet.row_dimensions[sheet.max_row].height = 25
     for cell in sheet[1]:
         cell.font = Font(name='Microsoft YaHei', bold=True, color='FFFFFF', size=11)
         cell.fill = PatternFill('solid', fgColor='244B40')
         cell.alignment = Alignment(vertical='center')
     widths = (8, 65, 16, 14, 14, 14, 14, 16)
+    if has_clients:
+        widths += (14, 22, 16, 60)
+    if repair:
+        widths += (50, 62, 60)
     for column, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(column)].width = width
     sheet.row_dimensions[1].height = 30

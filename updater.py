@@ -60,6 +60,8 @@ def release_from_payload(payload, current, system=None, machine=None):
     version = tag.lstrip('v')
     filename = f'URLHeat-{version}-{suffix}.zip'
     assets = {item['name']: item for item in payload.get('assets', [])}
+    if system == 'Windows' and filename not in assets and f'URLHeat-{version}-macOS-arm64.zip' in assets:
+        return None
     urls = []
     for name in (filename, filename + '.sha256'):
         if name not in assets:

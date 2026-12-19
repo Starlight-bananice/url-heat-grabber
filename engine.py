@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from urllib.request import getproxies
 from ui_model import platform_name, write_result_workbook
+import native_clients
 
 import time, re, csv, requests, json, platform, random
 from selenium.webdriver import Chrome  # 导入谷歌浏览器的类
@@ -1630,7 +1631,7 @@ OPT_TIEBA_PARSER_VERSION = 1
 OPT_TOUTIAO_PARSER_VERSION = 3
 OPT_WEIBO_PARSER_VERSION = 1
 OPT_XHS_PARSER_VERSION = 6
-OPT_RETRYABLE_STATUSES = {'处理失败', '访问受限', '需验证'}
+OPT_RETRYABLE_STATUSES = {'处理失败', '访问受限', '需验证', '未识别互动栏', '部分完成', '部分可读', '无可读数字', '待核验'}
 OPT_HTTP_HEADERS = {
     'User-Agent': (
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
@@ -2149,7 +2150,7 @@ def opt_is_supported(url):
 
 
 def opt_group(url):
-    if not opt_is_supported(url):
+    if not opt_is_supported(url) or platform_name(url) == '视频号':
         return 'unsupported'
     if platform_name(url) == '小红书':
         return 'xiaohongshu'
@@ -3193,12 +3194,18 @@ def opt_selenium_worker(bucket, group, driver_path, judge_needs, os_name, config
             opt_quit_driver(driver)
 
 
-def opt_signature(urls, judge_needs):
+def opt_signature(urls, judge_needs, native=False, repair=False, scope=None):
     payload = '\n'.join(urls) + f'\n{judge_needs}'
     if platform.system() == 'Windows':
         payload += f'\nv{OPT_CHECKPOINT_VERSION}'
     else:
         payload += f'\nparser={OPT_PARSER_VERSION}'
+    if scope:
+        payload += f'\nscope={scope}'
+    if native and any(map(native_clients.client_for, urls)):
+        payload += '\nclients=1'
+        if repair:
+            payload += '\nrepair=1'
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
@@ -3262,8 +3269,8 @@ def opt_load_checkpoint(path, urls, signature):
         return {}
 
 
-def opt_save_xlsx(path, results, urls=None, mode='1'):
-    write_result_workbook(path, results, urls, mode)
+def opt_save_xlsx(path, results, urls=None, mode='1', repair=False):
+    write_result_workbook(path, results, urls, mode, repair=repair)
 
 
 def opt_positive_int(value):
@@ -3280,7 +3287,7 @@ def opt_nonnegative_int(value):
     return value
 
 
-def opt_main(argv=None, on_event=None):
+def opt_main(argv=None, on_event=None, client_session=None, repair=False, scope=None):
     # The UI passes an event sink; all callbacks are queued, never Tk calls.
     def emit(kind, **payload):
         if on_event is not None:
@@ -3318,7 +3325,7 @@ def opt_main(argv=None, on_event=None):
     if args.limit:
         urls = urls[:args.limit]
     total = len(urls)
-    signature = opt_signature(urls, judge_needs)
+    signature = opt_signature(urls, judge_needs, native=client_session is not None, repair=repair, scope=scope)
     checkpoint_path = OPT_BASE_DIR / '链接判断结果_进行中.json'
     config = OptimizedConfig(
         page_timeout=max(1.0, args.page_timeout),
@@ -3336,10 +3343,13 @@ def opt_main(argv=None, on_event=None):
     driver_path = None
     indexed_urls = list(enumerate(urls, start=1))
     results = opt_load_checkpoint(checkpoint_path, urls, signature) if args.resume else {}
-    # Fetch exact duplicate URLs once, but retain every original row and index.
+    # Repair must obtain a fresh share URL per occurrence, including duplicate notes.
+    def key(index, url):
+        return index if repair and platform_name(url) == '小红书' else url
+
     occurrences = {}
     for index, url in indexed_urls:
-        occurrences.setdefault(url, []).append(index)
+        occurrences.setdefault(key(index, url), []).append(index)
     for indices in occurrences.values():
         restored = next((results[index] for index in indices if index in results), None)
         if restored is not None:
@@ -3354,7 +3364,7 @@ def opt_main(argv=None, on_event=None):
     def callback(index, row):
         with lock:
             previous = len(results)
-            for original_index in occurrences[urls[index - 1]]:
+            for original_index in occurrences[key(index, urls[index - 1])]:
                 if original_index in results:
                     continue
                 results[original_index] = dict(row)
@@ -3366,12 +3376,20 @@ def opt_main(argv=None, on_event=None):
                 opt_write_checkpoint(checkpoint_path, results, total, signature)
 
     groups = {'toutiao': [], 'douyin': [], 'kuaishou': [], 'xiaohongshu': [], 'other': []}
+    clients = {'微信': [], '小红书': []}
     scheduled = set()
     for item in indexed_urls:
         index, url = item
-        if index in results or url in scheduled:
+        if index in results or key(index, url) in scheduled:
             continue
-        scheduled.add(url)
+        scheduled.add(key(index, url))
+        client = native_clients.client_for(url) if client_session is not None else None
+        if scope and client != scope:
+            callback(index, opt_result_row(url, status='非本平台'))
+            continue
+        if client:
+            clients[client].append(item)
+            continue
         group = opt_group(url)
         if group == 'unsupported':
             callback(index, opt_result_row(url, status='不支持'))
@@ -3387,7 +3405,8 @@ def opt_main(argv=None, on_event=None):
     }
     tasks = []
     for group in ('toutiao', 'douyin', 'kuaishou', 'xiaohongshu', 'other'):
-        for bucket in opt_split_buckets(groups[group], worker_limits[group]):
+        limit = 1 if client_session is not None else worker_limits[group]
+        for bucket in opt_split_buckets(groups[group], limit):
             tasks.append((bucket, group))
 
     # macOS Apple Events may resolve another platform's temporary Chrome.
@@ -3395,15 +3414,41 @@ def opt_main(argv=None, on_event=None):
     xhs_tasks = [task for task in tasks if task[1] == 'xiaohongshu' and os_name == 'Darwin']
     tasks = [task for task in tasks if task not in xhs_tasks]
 
-    print(
-        f'开始处理 {total} 条链接；并发配置：头条 {config.toutiao_workers}、'
-        f'抖音 {config.douyin_workers}、其他 {config.other_workers}，'
-        f'实际浏览器最多 {OPT_MAX_TOTAL_WORKERS} 个。'
-    )
     run_error = None
     try:
-        emit('phase', text='正在抓取；首次使用可能需要准备浏览器组件')
-        if tasks:
+        if client_session is not None:
+            def client_result(index, fields):
+                row = opt_result_row(urls[index - 1])
+                row.update(fields)
+                callback(index, row)
+
+            # Finish all WeChat pages while the selected search window has focus.
+            # Keep the original indices for callbacks, duplicates and checkpoints.
+            for client, bucket in clients.items():
+                if not bucket or OPT_STOP_EVENT.is_set():
+                    continue
+                message = f'正在逐条抓取 · {client} {len(bucket)} 条'
+                if client == '微信':
+                    message += ' · 请保持「搜一搜」在前台'
+                print(message)
+                emit('phase', text=message)
+                if client_session.collect(client, bucket, judge_needs, OPT_STOP_EVENT, client_result, repair=repair):
+                    run_error = '客户端抓取中断'
+            for bucket, group in tasks:
+                if OPT_STOP_EVENT.is_set():
+                    break
+                message = f'正在逐条抓取 · 无头浏览器 · {platform_name(bucket[0][1]) if group != "other" else "其他网页"} {len(bucket)} 条'
+                print(message)
+                emit('phase', text=message)
+                opt_worker(bucket, group, driver_path, judge_needs, os_name, config, callback)
+        else:
+            print(
+                f'开始处理 {total} 条链接；并发配置：头条 {config.toutiao_workers}、'
+                f'抖音 {config.douyin_workers}、其他 {config.other_workers}，'
+                f'实际浏览器最多 {OPT_MAX_TOTAL_WORKERS} 个。'
+            )
+            emit('phase', text='正在抓取；首次使用可能需要准备浏览器组件')
+        if tasks and client_session is None:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(OPT_MAX_TOTAL_WORKERS, len(tasks))
             ) as executor:
@@ -3431,7 +3476,7 @@ def opt_main(argv=None, on_event=None):
         with lock:
             opt_write_checkpoint(checkpoint_path, results, total, signature)
             emit('phase', text='正在保存 Excel 结果，请稍候')
-            opt_save_xlsx(output_path, results, urls, judge_needs)
+            opt_save_xlsx(output_path, results, urls, judge_needs, repair=repair)
             emit('saved', path=str(output_path), completed=len(results), total=total)
 
     print(f'结果已保存：{output_path}')

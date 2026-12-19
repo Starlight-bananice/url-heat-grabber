@@ -17,10 +17,10 @@ import selenium
 from openpyxl import Workbook, load_workbook
 
 import engine
-from ui_model import EXPORT_HEADERS
+from ui_model import EXPORT_HEADERS, CLIENT_COLUMNS
 
 
-def run_smoke_test(app_class, directory):
+def run_smoke_test(app_class, directory, integrated=False):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     report = {'ok': False, 'frozen': bool(getattr(sys, 'frozen', False)),
@@ -49,7 +49,12 @@ def run_smoke_test(app_class, directory):
                            f'<div class="pc-pb-first-floor-interactive">{actions}</div>', encoding='utf-8')
         workbook = Workbook()
         workbook.active.append(['链接', '备注'])
-        for link in [url, url, 'https://example.com/unsupported']:
+        links = [url, url, 'https://example.com/unsupported']
+        if integrated:
+            # Real helper, invalid paths only. No device, window selection or live content.
+            links = ['https://www.xiaohongshu.com/user/profile/abc', url,
+                     'https://mp.weixin.qq.com/not-an-article', url, 'https://example.com/unsupported']
+        for link in links:
             workbook.active.append([link, '受控测试'])
         input_file = directory / '导入样本.xlsx'
         workbook.save(input_file)
@@ -87,10 +92,12 @@ def run_smoke_test(app_class, directory):
             assert manifest['version'] == '0.7.5'
             assert (exported / 'background.js').is_file()
             report['chrome_extension_bundled'] = True
+        if integrated:
+            app.show_page('mixed')
         report['font'] = app.font_name
         report['tk'] = app.tk.call('info', 'patchlevel')
         app.import_file(input_file)
-        assert app.refresh_input().links == [url, url, 'https://example.com/unsupported']
+        assert app.refresh_input().links == links
         started = time.monotonic()
 
         def fail(exc):
@@ -117,24 +124,29 @@ def run_smoke_test(app_class, directory):
                     app.after(200, check_done)
                     return
                 assert app.export_saved, app.status.get()
-                assert [v.get() for v in app.stat_values] == ['3', '2', '1', '0']
+                assert [v.get() for v in app.stat_values] == [str(len(links)), '2', str(len(links) - 2), '0']
                 output = load_workbook(app.output_path, read_only=True, data_only=True)
                 try:
                     rows = list(output.active.values)
                 finally:
                     output.close()
                 data = [dict(zip(rows[0], row)) for row in rows[1:]]
-                assert rows[0] == EXPORT_HEADERS, rows[0]
-                assert len(data) == 3, data
+                assert rows[0] == EXPORT_HEADERS + (CLIENT_COLUMNS if integrated else ()), rows[0]
+                assert len(data) == len(links), data
+                if integrated:
+                    assert [row['抓取方式'] for row in data] == ['小红书', '无头浏览器', '微信', '无头浏览器', None]
+                    assert '笔记长链' in data[0]['说明'] and '公众号文章' in data[2]['说明']
                 expected = dict(zip(engine.OPT_RESULT_HEADERS[2:], ('108', '42', '6', '7', None)))
-                assert {key: data[0][key] for key in expected} == expected, data
-                assert {key: data[1][key] for key in expected} == expected, data
-                assert [row['链接'] for row in data] == [url, url, 'https://example.com/unsupported']
-                assert data[2]['链接状态'] == '不支持', data
+                assert [row['链接'] for row in data] == links
+                for row in data:
+                    if row['链接'] == url:
+                        assert {key: row[key] for key in expected} == expected, data
+                    else:
+                        assert row['链接状态'] == '不支持', data
                 assert report['navigations'] == 1
                 app.render_table()
                 app.update_idletasks()
-                assert len(app.tree.get_children()) == 3
+                assert len(app.tree.get_children()) == len(links)
                 assert report.get('browser') and report['manager_bundled']
                 report.update(ok=True, rows=data, stats=[v.get() for v in app.stat_values],
                               output=str(app.output_path), status=app.status.get(),

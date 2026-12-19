@@ -150,8 +150,14 @@ class DesktopFlowTests(unittest.TestCase):
         self.assertTrue(self.app.result_focus)
         self.app.retry_attention()
         self.assertFalse(self.app.result_focus)
-        self.assertEqual(self.app.refresh_input().links, ['https://weibo.com/1/2'])
-        self.assertFalse(self.app.resume.get())
+        self.assertEqual(self.app.refresh_input().links, ['https://weibo.com/1/1', 'https://weibo.com/1/2'])
+        self.assertTrue(self.app.resume.get())
+        with patch('engine.opt_worker', side_effect=self.fake_worker) as worker:
+            self.app.start()
+            self.wait_done()
+        self.assertEqual(worker.call_args.args[0], [(2, 'https://weibo.com/1/2')])
+        self.assertEqual(self.app.results[1]['点赞'], '2')
+        self.assertEqual(len(self.app.results), 2)
 
     def test_bad_output_directory_is_an_inline_error_and_keeps_input(self):
         path = self.root / 'file'
@@ -162,6 +168,50 @@ class DesktopFlowTests(unittest.TestCase):
         self.assertFalse(self.app.running)
         self.assertIn('无法开始', self.app.status.get())
         self.assertEqual(self.app.refresh_input().links, ['https://example.com/a'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS workspaces')
+    def test_workspaces_preserve_inputs_modes_and_share_rows(self):
+        app = self.app
+        note = 'https://xhslink.cn/a/abc'
+        wx = 'https://mp.weixin.qq.com/s/demo'
+        items = [note, wx, note, wx]
+        app.set_input(note)
+        app.show_page('mixed')
+        self.assertFalse(app.repair.get())
+        app.set_input(wx)
+        app.show_page('wechat')
+        self.assertFalse(app.refresh_input().links)
+        app.show_page('xhs')
+        self.assertTrue(app.repair.get())
+        self.assertIn('repaired', app.tree['displaycolumns'])
+        app.set_input('\n'.join(items))
+        app.mode.set('0')
+        def repair(client, bucket, mode, stop, callback, **options):
+            self.assertEqual((client, mode, options['repair']), ('小红书', '0', True))
+            for index, url in bucket:
+                callback(index, {'链接状态':'正常','抓取方式':client,'分享链接':note + str(index)})
+        with patch.object(app.clients, 'collect', repair), patch('engine.opt_worker') as browser:
+            app.start()
+            self.wait_done()
+            browser.assert_not_called()
+        self.assertEqual(app.run_links, items)
+        with patch.object(app, 'clipboard_clear'), patch.object(app, 'clipboard_append') as copy:
+            app.copy_shares()
+            copy.assert_called_once_with('\n'.join([note+'1', '', note+'3', '']))
+        record = app.task
+        app.show_page('classic')
+        self.assertEqual(app.refresh_input().links, [note])
+        with patch.object(app.clients, 'collect') as collect, patch('engine.opt_worker', self.fake_worker):
+            app.start()
+            self.wait_done()
+            collect.assert_not_called()
+        app.show_page('mixed')
+        self.assertEqual(app.refresh_input().links, [wx])
+        app.load_history_record(record)
+        self.assertEqual(app.workspace, 'xhs')
+        self.assertTrue(app.repair.get())
+        self.assertEqual(app.run_links, items)
+        self.assertEqual(app.results[3]['分享链接'], note+'3')
 
     def test_layout_at_minimum_size(self):
         self.app.deiconify()
